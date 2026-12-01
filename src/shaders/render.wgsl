@@ -774,8 +774,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     // ciśnienie: stała skala (wxscales.js, mslp)
     col = wxPal(8u, val);
   } else if (cm >= 41u && cm <= 43u) {
-    // uskok wiatru [m/s], SRH [m²/s²], SCP – skale Meteologix (klasy stałe)
-    col = wxPal(select(select(WX_SCP, WX_SRH, cm == 42u), WX_SHEAR, cm == 41u), val);
+    // uskok wiatru, SRH [m²/s²], SCP – skale Meteologix (klasy stałe); progi uskoku w węzłach – pole w m/s przeliczone (× 1.944)
+    col = wxPal(select(select(WX_SCP, WX_SRH, cm == 42u), WX_SHEAR, cm == 41u), select(val, val * 1.943844, cm == 41u));
   } else if (cm >= 22u && cm <= 27u) {
     // skale WX Charts (klasy progowe, wxscales.js): wiatr w km/h; opad i śnieg poniżej pierwszego progu – teren
     let p = cm - 22u;
@@ -1283,8 +1283,8 @@ fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let vw = 0.5 * (state[V_OFF + l] + state[V_OFF + kw * NXY + wrapi(i32(cj) + 1, NY) * NX + ci]);
     var sp = length(vec2f(uw, vw));
     var ud = vec2f(uw, vw);
-    // na mapach: kierunek z 1. poziomu, długość wg wiatru na 10 m (profil logarytmiczny)
-    if (isMap) { sp = sfcAt(S_U10, cc); }
+    // na mapach: kierunek z 1. poziomu (pola UA, VA – ten sam wiatr w środku oczka; jest też w zapisie powtórki), długość wg wiatru na 10 m
+    if (isMap) { ud = vec2f(sfcAt(S_UA, cc), sfcAt(S_VA, cc)); sp = sfcAt(S_U10, cc); }
     // mapy burzowe: wektor ścinania 0–6 km (pełna długość przy 30 m/s)
     if (f == 51u || f == 55u || f == 56u) { ud = vec2f(sfcAt(S_SHU, cc), sfcAt(S_SHV, cc)); sp = 0.5 * length(ud); }
     if (sp > 0.3) {

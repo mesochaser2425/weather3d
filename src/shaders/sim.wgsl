@@ -2334,7 +2334,8 @@ fn lsOne(off: u32, l: u32, k: u32, theta: bool, wl: f32, dev: bool) -> f32 {
   else if (theta) { d += vg[VG_TC + ka] - vg[VG_TC + kc]; }
   return -P.dt * wl * vg[VG_WLS + k] * d / (vg[VG_ZC + ka] - vg[VG_ZC + kc]);
 }
-fn lsTend(off: u32, l: u32, k: u32, theta: bool) -> f32 {
+// część pełnego unoszenia (0…1) w komórce – wspólna dla θ' i q_v (advectScalars liczy ją raz)
+fn lsFm(l: u32, k: u32) -> f32 {
   // osiadanie z suwaka (stała masa powietrza): pełne ogrzewanie adiabatyczne, równoważy ochładzanie
   // radiacyjne. Ruch pionowy z modelu synoptycznego (fronty, wyże): θ i para tylko jako odchyłka od pola
   // docelowego – temperatura i wilgotność dużej skali mają już w sobie skutki wznoszenia / osiadania
@@ -2367,7 +2368,7 @@ fn lsTend(off: u32, l: u32, k: u32, theta: bool) -> f32 {
   // pełne unoszenie tylko w części, której domena nie wznosi sama (?lwd=0 – dawniej pełne zawsze): ciepło kondensacji napędza w domenie własne wznoszenie, które samo ściąga parę z otoczenia,
   // a pełne unoszenie dokładało do niego jeszcze całe wznoszenie modelu – przy stojącym niżu sumy dobowe ponad miarę. Zapis użytkownika (lipiec, 7.5 km, doby niżu z modelem 10.7 / 11.9 / 5 mm):
   // domena 37.1 → 30.4 mm przy 27.5 mm modelu, oczka ≥ 50 mm 1361 → 418, ≥ 100 mm 162 → 53, maks. 189 → 160 mm
-  if (LWD > 0.0 && wl > 0.0) { fm *= clamp(1.0 - 0.5 * (state[W_OFF + l] + state[W_OFF + l + NXY]) / max(wl * vg[VG_WLS + k], 0.005), 0.0, 1.0); }
+  if (LWD > 0.0 && wl > 0.0) { fm *= clamp(1.0 - 0.5 * (state[W_OFF + l] + state[W_OFF + l + NXY]) / max(wl * vg[VG_WLS + k], 0.005), 0.0, LWX); }
   fm *= select(1.0, fpc, fpc > 0.0) * P.rainF;   // × mnożnik z manipulacji atmosfery (powyżej 1: więcej pary i ochłodzenia niż ze wznoszenia dużej skali)
   // w strefie wyostrzonego frontu wznoszenie robi sama domena (skok wiatru Φ skupia zbieżność całego pasa modelu synoptycznego na wąskiej linii), więc pełne unoszenie liczyłoby je
   // podwójnie: największe opady przy przejściu frontów. W cieple (przy gruncie ≥ ~14–21 °C, jak warstwy nasycone w celu) na każdym froncie; w chłodzie tylko na ostrych frontach chłodnych (mały stopień L – ?fdb=0: dawniej tylko
@@ -2388,13 +2389,22 @@ fn lsTend(off: u32, l: u32, k: u32, theta: bool) -> f32 {
     let tTs = (vg[VG_TC + k] + tgAt(0u, l, P.ta0)) * vg[VG_EXC + k];
     fm *= 1.0 - SFM * smoothstep(0.88, 0.97, tgAt(1u, l, P.ta0) / qsatMix(tTs, vg[VG_PRS + k]));
   }
+  return fm;
+}
+fn lsTendF(off: u32, l: u32, k: u32, theta: bool, fm: f32) -> f32 {
+  let wl = tgSfc(3u, l % NXY, P.ta0);
   return lsOne(off, l, k, theta, P.wls, false) + (1.0 - fm) * lsOne(off, l, k, theta, wl, true) + fm * lsOne(off, l, k, theta, wl, false);
 }
+fn lsTend(off: u32, l: u32, k: u32, theta: bool) -> f32 { return lsTendF(off, l, k, theta, lsFm(l, k)); }
 
 @compute @workgroup_size(WG)
 fn advect(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
   let id = lin_id(gid, nwg);
   if (id >= STATE_LEN) { return; }
+  if (ADV6 > 0.0 && id >= T_OFF) {
+    if (id < T_OFF + N) { advectScalars(id - T_OFF); }
+    return;
+  }
   var kind: u32;     // 0 u, 1 v, 2 w, 3 θ', 4 q_v, 5 q_c, 6 q_i, 7 q_r, 8 N_r
   var l: u32;
   if (id < V_OFF) { kind = 0u; l = id; }
@@ -2536,6 +2546,98 @@ fn advect(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nw
   tmp[id] = val;
 }
 
+// Adwekcja sześciu skalarów komórki (θ', q_v, q_c, q_i, q_r, N_r) jednym wątkiem (?adv6=0 – każdy osobnym wątkiem, dawniej): punkt
+// odejścia, wagi interpolacji trójsześciennej i część wymuszeń dużej skali wspólna dla θ' i q_v liczone raz zamiast 6 (2) razy –
+// rachunek każdego pola jak w `advect`
+fn advectScalars(l: u32) {
+  let i = l % NX;
+  let j = (l / NX) % NY;
+  let k = l / NXY;
+  let ii = i32(i);
+  let jj = i32(j);
+  if (!fluid(ii, jj, k)) {
+    for (var f = 0u; f < 6u; f++) { tmp[T_OFF + f * N + l] = state[T_OFF + f * N + l]; }
+    work[W_R + l] = 0.0;
+    return;
+  }
+  let p0 = vec3f(f32(i) + 0.5, f32(j) + 0.5, f32(k) + 0.5);
+  let dt = P.dt;
+  var pm = p0 - 0.5 * dt * vel(p0);
+  pm.z = clamp(pm.z, 0.0, f32(NZ));
+  var pd = p0 - dt * vel(pm);
+  pd.z = clamp(pd.z, 0.0, f32(NZ));
+  let wd = trilin(0u, W_OFF, NZ + 1u, pd.x - 0.5, pd.y - 0.5, pd.z);
+  pd.z = clamp(S_of_z(vg[VG_ZC + k] - dt * wd), 0.0, f32(NZ));
+  let q = pd - vec3f(0.5, 0.5, 0.5);
+  // interpolacja trójsześcienna sześciu pól: te same węzły i wagi, zakres monotoniczny każdego pola osobno (jak tricubic)
+  let xf = floor(q.x);
+  let yf = floor(q.y);
+  let kc = clamp(q.z, 0.0, f32(NZ - 1u));
+  let kf = min(floor(kc), f32(NZ - 2u));
+  let wx = cr_w(q.x - xf);
+  let wy = cr_w(q.y - yf);
+  let wz = cr_w(kc - kf);
+  let i0 = i32(xf);
+  let j0 = i32(yf);
+  let k0 = i32(kf);
+  let ix = vec4u(wrapi(i0 - 1, NX), wrapi(i0, NX), wrapi(i0 + 1, NX), wrapi(i0 + 2, NX));
+  var lo = array<f32, 6>(1e30, 1e30, 1e30, 1e30, 1e30, 1e30);
+  var hi = array<f32, 6>(-1e30, -1e30, -1e30, -1e30, -1e30, -1e30);
+  var acc = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+  for (var c = 0; c < 4; c++) {
+    let kk = u32(clamp(k0 - 1 + c, 0, i32(NZ) - 1));
+    var accy = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (var b = 0; b < 4; b++) {
+      let row = kk * NXY + wrapi(j0 - 1 + b, NY) * NX;
+      let inner = (b == 1 || b == 2) && (c == 1 || c == 2);
+      for (var f = 0u; f < 6u; f++) {
+        let rf = T_OFF + f * N + row;
+        let x0 = state[rf + ix.x];
+        let x1 = state[rf + ix.y];
+        let x2 = state[rf + ix.z];
+        let x3 = state[rf + ix.w];
+        accy[f] += wy[b] * (wx.x * x0 + wx.y * x1 + wx.z * x2 + wx.w * x3);
+        if (inner) {
+          lo[f] = min(lo[f], min(x1, x2));
+          hi[f] = max(hi[f], max(x1, x2));
+        }
+      }
+    }
+    for (var f = 0u; f < 6u; f++) { acc[f] += wz[c] * accy[f]; }
+  }
+  // duża skala (θ', q_v): zmiana celu wzdłuż poziomej drogi cząstki i wyostrzenie frontów Φ (jak w `advect`)
+  var flsT = tgAt(0u, l, P.ta1) - tgBil(0u, q.x, q.y, k, P.ta0);
+  var flsQ = tgAt(1u, l, P.ta1) - tgBil(1u, q.x, q.y, k, P.ta0);
+  if (k < KFR) {
+    flsT += phAt((P.step + 1u) & 1u, 0u, l) - phBil(P.step & 1u, 0u, q.x, q.y, k);
+    flsQ += phAt((P.step + 1u) & 1u, 1u, l) - phBil(P.step & 1u, 1u, q.x, q.y, k);
+  }
+  let col = j * NX + i;
+  let kb = kbAt(ii, jj);
+  let fmL = lsFm(l, k);
+  // θ' (jak kind 3 w `advect`)
+  var vt = clamp(acc[0], lo[0], hi[0]);
+  vt += th0At(vg[VG_ZC + k] - dt * wd) - vg[VG_TC + k];
+  vt += dt * vg[VG_RCOOL + k];
+  vt += lsTendF(T_OFF, l, k, true, fmL) + flsT;
+  let fqr = select(1.0, vg[VG_HF + col], KBZ > 0.0);
+  if (k == kb) {
+    vt += dt * (sfc[sf(S_H, col)] - fqr * sfc[sf(S_QRAD, col)]) / (vg[VG_RC + k] * CP * vg[VG_HF + col] * vg[VG_DZC + k] * vg[VG_EXC + k]);
+    vt += P.noiseAmp * rand11(l + P.step * NXY);
+  } else if (k == kb + 1u && fqr < 1.0) {
+    vt -= dt * (1.0 - fqr) * sfc[sf(S_QRAD, col)] / (vg[VG_RC + k] * CP * vg[VG_DZC + k] * vg[VG_EXC + k]);
+  }
+  let thT = tgAt(0u, l, P.ta1);
+  tmp[T_OFF + l] = thT + (vt - thT) / (1.0 + dt * damping(vg[VG_ZC + k]));
+  // q_v: wymuszenia dużej skali po korekcie masy (mass_apply)
+  work[W_R + l] = flsQ + lsTendF(QV_OFF, l, k, false, fmL);
+  tmp[QV_OFF + l] = max(clamp(acc[1], lo[1], hi[1]), 0.0);
+  tmp[QC_OFF + l] = clamp(acc[2], lo[2], hi[2]);
+  tmp[QI_OFF + l] = clamp(acc[3], lo[3], hi[3]);
+  tmp[QR_OFF + l] = clamp(acc[4], lo[4], hi[4]);
+  tmp[NR_OFF + l] = max(clamp(acc[5], lo[5], hi[5]), 0.0);
+}
+
 // ======================= Turbulencja podsiatkowa: Smagorinsky 3D =======================
 // Poprawka na stabilność tylko tłumi mieszanie w warstwach stałych; w chwiejnych nie wzmacnia go,
 // żeby transport ciepła przejmowała rozwiązana konwekcja.
@@ -2659,6 +2761,211 @@ fn openF(f: u32, i: i32, j: i32, k: u32) -> bool {
 
 // najniższy poziom, od którego punkt pola f w kolumnie (i, j) jest otwarty (teren schodkowy) – nie zależy od k,
 // więc w dyfuzji liczony raz na kolumnę zamiast sprawdzania terenu dla każdego poziomu i sąsiada
+// Mieszanie w dwóch jądrach (?dsp=0 – jedno jądro `diffuse`, dawniej): część 1 – jawna prawa strona w każdej komórce każdego pola
+// (mieszanie poziome, hiperdyfuzja ∇⁴, tłumienie dywergencji, Coriolis dla v, wyporność dla w) do bufora state; część 2 (diffuse_col)
+// rozwiązuje w nim układ trójdiagonalny kolumny. Rachunek jak w `diffuse`, ale jawna część równolegle w ~8 mln wątków zamiast pętli po
+// poziomach w wątku kolumny
+@compute @workgroup_size(WG)
+fn diffuse_rhs(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let id = lin_id(gid, nwg);
+  if (id >= 9u * NW) { return; }
+  let f = id / NW;
+  let lw = id % NW;
+  let k = lw / NXY;
+  let col = lw % NXY;
+  let i = i32(col % NX);
+  let j = i32(col / NX);
+  let dt = P.dt;
+  var off: u32;
+  var nl = NZ;
+  var di = 0;
+  var dj = 0;
+  var kbf: u32;   // pierwszy poziom nad gruntem
+  switch f {
+    case 0u: { off = U_OFF; di = -1; kbf = max(kbAt(i - 1, j), kbAt(i, j)); }
+    case 1u: { off = V_OFF; dj = -1; kbf = max(kbAt(i, j - 1), kbAt(i, j)); }
+    case 2u: { off = W_OFF; nl = NZ + 1u; kbf = kbAt(i, j) + 1u; }
+    default: { off = T_OFF + (f - 3u) * N; kbf = kbAt(i, j); }
+  }
+  if (k >= nl) { return; }
+  let khmax = 0.2 * min(DX, DY) * min(DX, DY) / dt;   // stabilność jawnej dyfuzji poziomej
+  let thE = openThr(f, i + 1, j);
+  let thW = openThr(f, i - 1, j);
+  let thN = openThr(f, i, j + 1);
+  let thS = openThr(f, i, j - 1);
+  if (k < kbf || (f == 2u && k == NZ)) { state[off + k * NXY + col] = 0.0; return; }
+  let kk = kpoint(f, i, j, k, true);
+  let c = tmp[off + k * NXY + col];
+  // poziomo: strumienie przez ściany z K uśrednionym na ścianie (postać zachowawcza)
+  let ke = min(0.5 * (kk + kpoint(f, i + 1, j, k, true)), khmax);
+  let kw = min(0.5 * (kk + kpoint(f, i - 1, j, k, true)), khmax);
+  let kn = min(0.5 * (kk + kpoint(f, i, j + 1, k, true)), khmax);
+  let ks = min(0.5 * (kk + kpoint(f, i, j - 1, k, true)), khmax);
+  let cE = select(c, tmp[off + cidx(i + 1, j, k)], k >= thE);
+  let cW = select(c, tmp[off + cidx(i - 1, j, k)], k >= thW);
+  let cN = select(c, tmp[off + cidx(i, j + 1, k)], k >= thN);
+  let cS = select(c, tmp[off + cidx(i, j - 1, k)], k >= thS);
+  let lap = (ke * (cE - c) + kw * (cW - c)) / (DX * DX) + (kn * (cN - c) + ks * (cS - c)) / (DY * DY);
+  var rhs = c + dt * lap;
+  // hiperdyfuzja ∇⁴ (u, v, w, θ'): tłumi tylko najkrótsze fale (2 oczka, τ ≈ 5 min; 4 oczka ~16× słabiej,
+  // jak filtr 6. rzędu w WRF) – usuwa wąskie, regularne paski wznoszeń wzdłuż wiatru („undulatusy”) i
+  // komórki konwekcyjne w skali jednego oczka; na siatkach LES wyłączona
+  // (laplasjan policzony wcześniej w jądrze lap4 – tu tylko drugi laplasjan, 5 odczytów zamiast 13 sąsiadów)
+  if (f <= 3u && DX > 400.0 && k < NZ) {
+    let lb = W_R + f * N;
+    let lC = work[lb + k * NXY + col];
+    var d4 = 0.0;
+    if (k >= thE) { d4 += work[lb + cidx(i + 1, j, k)] - lC; }
+    if (k >= thW) { d4 += work[lb + cidx(i - 1, j, k)] - lC; }
+    if (k >= thN) { d4 += work[lb + cidx(i, j + 1, k)] - lC; }
+    if (k >= thS) { d4 += work[lb + cidx(i, j - 1, k)] - lC; }
+    rhs -= smoothstep(400.0, 900.0, DX) * dt / (16.0 * 300.0) * d4;   // ∇⁴ · DX⁴
+  }
+  // ta sama hiperdyfuzja dla q_v (zachowawcza): w szarej strefie (1–5 km) konwekcja zapada się do 1–2 oczek
+  // i wilgoć (a z nią chmury i opad) tworzyła szum „piksel po pikselu” – migotanie i kraty na satelicie
+  if (f == 4u && DX > 400.0 && k < NZ) {
+    let lC = lapQ(off, i, j, k);
+    var d4 = 0.0;
+    if (k >= thE) { d4 += lapQ(off, i + 1, j, k) - lC; }
+    if (k >= thW) { d4 += lapQ(off, i - 1, j, k) - lC; }
+    if (k >= thN) { d4 += lapQ(off, i, j + 1, k) - lC; }
+    if (k >= thS) { d4 += lapQ(off, i, j - 1, k) - lC; }
+    rhs -= smoothstep(400.0, 900.0, DX) * dt / (16.0 * 300.0) * d4;
+  }
+  // tłumienie dywergencji (grube siatki, W_CU): tłumi tylko zbieżno-rozbieżną część przepływu w małej
+  // skali (2–6 oczek), nie wiry ani przepływ geostroficzny – zapobiega samonapędzającym się krążeniom
+  // kondensacyjnym (CISK, „burze punktów siatki” z ulewami po kilkaset mm); jak w WRF/MPAS
+  if (f < 2u && W_CU > 0.0) {
+    let nud = DDAMP * W_CU * DX * DY / dt;
+    if (f == 0u) { rhs += dt * nud * (hdiv(i, j, k) - hdiv(i - 1, j, k)) / DX; }
+    else { rhs += dt * nud * (hdiv(i, j, k) - hdiv(i, j - 1, k)) / DY; }
+  }
+  if (f == 1u) {
+    // Coriolis dla v: −f (u − u_g), u już po kroku (z `advect`)
+    rhs -= dt * fcorAt(j) * (uAtV(i, j, k) - tgUAtV(i, j, k));
+  }
+  if (f == 2u) {
+    // Wyporność względem stanu dużej skali (pola docelowego): b = g [(θ' − θ'_d)/θ0 + 0.61 (q_v − q_v,d)
+    // − q_c − q_i − q_r] na poziomie w. Duża skala jest w równowadze hydrostatycznej i geostroficznej
+    // z wiatrem docelowym (model synoptyczny), więc jej gradient temperatury nie może drugi raz
+    // napędzać przepływu przez ciśnienie z solvera (przy sztywnym wieku dawało to fałszywy wiatr
+    // przy gruncie rzędu połowy wiatru termicznego).
+    let a = (k - 1u) * NXY + col;
+    let b = k * NXY + col;
+    let thw = 0.5 * (tmp[T_OFF + a] - tgAt(0u, a, P.ta1) + tmp[T_OFF + b] - tgAt(0u, b, P.ta1));
+    let qvw = 0.5 * (tmp[QV_OFF + a] - tgAt(1u, a, P.ta1) + tmp[QV_OFF + b] - tgAt(1u, b, P.ta1));
+    let qlw = 0.5 * (tmp[QC_OFF + a] + tmp[QC_OFF + b] + tmp[QI_OFF + a] + tmp[QI_OFF + b]
+                   + tmp[QR_OFF + a] + tmp[QR_OFF + b]);
+    rhs += dt * G * (thw / vg[VG_TW + k] + 0.61 * qvw - qlw);
+  }
+  state[off + k * NXY + col] = rhs;
+}
+
+// Mieszanie, część 2: układ trójdiagonalny kolumny (pionowo niejawnie) z prawą stroną z diffuse_rhs; K pionowe w oknie trzech poziomów
+@compute @workgroup_size(64)
+fn diffuse_col(@builtin(global_invocation_id) gid: vec3u) {
+  let id = gid.x;
+  if (id >= 9u * NXY) { return; }
+  let f = id / NXY;
+  let col = id % NXY;
+  let i = i32(col % NX);
+  let j = i32(col / NX);
+  let dt = P.dt;
+  var off: u32;
+  var nl = NZ;
+  var di = 0;
+  var dj = 0;
+  var kbf: u32;   // pierwszy poziom nad gruntem
+  switch f {
+    case 0u: { off = U_OFF; di = -1; kbf = max(kbAt(i - 1, j), kbAt(i, j)); }
+    case 1u: { off = V_OFF; dj = -1; kbf = max(kbAt(i, j - 1), kbAt(i, j)); }
+    case 2u: { off = W_OFF; nl = NZ + 1u; kbf = kbAt(i, j) + 1u; }
+    default: { off = T_OFF + (f - 3u) * N; kbf = kbAt(i, j); }
+  }
+
+  // Tarcie o powierzchnię: τ = ρ C_D |V| V, C_D·|V| z kroku `surface` (Louis), liczone niejawnie
+  var drag = 0.0;
+  if (f < 2u) {
+    let cdu = 0.5 * (sfc[sf(S_CDU, col)] + sfc[sf(S_CDU, wrapi(j + dj, NY) * NX + wrapi(i + di, NX))]);
+    drag = dt * cdu / (vg[VG_DZC + kbf] * select(aV(i, j, kbf), aU(i, j, kbf), f == 0u));
+  }
+
+  // Cienka komórka przy gruncie (hf < 1, ?tlk=0 – bez) łączona mieszaniem z warstwą wyżej, τ ~15 min / (1 − hf) (jak łączenie cienkich komórek przy oczkach przyciętych). Strumienie z gruntu idą w jej małą masę (hf·dz), a nocą
+  // mieszanie w górę prawie nie działa, więc oczka, których teren wypada tuż pod ścianą warstwy (~120, ~210, ~300 m), były co noc najzimniejsze: przebieg 4-letni, stacje o hf < 0.7 (25 z 50) mają 42 z 48 rekordów Tmin miesiąca, ciche noce −1.3…−1.8 K
+  // wobec −0.1…−0.6 K pozostałych; na mapie Tmin „zawsze w tych samych miejscach”
+  var kLnk = 0.0;
+  if (TLK > 0.0 && f != 2u && kbf + 1u < NZ) {
+    let hk0 = select(select(vg[VG_HF + col], aV(i, j, kbf), f == 1u), aU(i, j, kbf), f == 0u);
+    kLnk = TLK * clamp(1.0 - hk0, 0.0, 1.0) * vg[VG_DZW + kbf + 1u] * vg[VG_DZW + kbf + 1u] / 900.0;
+  }
+  // odległość środka komórki przy gruncie (części nad gruntem / otwartej części ściany) od środka warstwy wyżej: przy cienkiej komórce
+  // mniejsza niż odległość środków całych warstw (o 0.5·(1 − hf)·dz) – z odległością nominalną strumień między nimi był
+  // przy hf 0.3 o ~⅓ za słaby (?kbz=0 – dawniej)
+  var dEff = 0.0;
+  if (KBZ > 0.0 && f != 2u && kbf + 1u < NZ) {
+    let hk1 = select(select(vg[VG_HF + col], aV(i, j, kbf), f == 1u), aU(i, j, kbf), f == 0u);
+    dEff = vg[VG_DZW + kbf + 1u] - 0.5 * (1.0 - clamp(hk1, 0.0, 1.0)) * vg[VG_DZC + kbf];
+  }
+  var cp: array<f32, NZ + 1u>;
+  var dp: array<f32, NZ + 1u>;
+  // K pionowe w punkcie pola (dawniej tablica kp z pierwszej pętli): kpm = kp[k − 1], kpc = kp[k], kpn = kp[k + 1]; pod gruntem 0
+  var kpm = 0.0;
+  var kpc = select(0.0, kpoint(f, i, j, 0u, false), f != 2u && kbf == 0u);
+  for (var k = 0u; k < nl; k++) {
+    let kpn = select(0.0, kpoint(f, i, j, k + 1u, false), f != 2u && k + 1u < nl && k + 1u >= kbf);
+    var a = 0.0;
+    var c = 0.0;
+    var b = 1.0;
+    var r = state[off + k * NXY + col];   // prawa strona z diffuse_rhs (pod gruntem 0)
+    if (k >= kbf && !(f == 2u && k == NZ)) {
+      if (f == 2u) {
+        let rw = vg[VG_RW + k];
+        a = -dt * kcell(i, j, k - 1u, false, false) * vg[VG_RC + k - 1u] / (vg[VG_DZC + k - 1u] * vg[VG_DZW + k] * rw);
+        c = -dt * kcell(i, j, k, false, false) * vg[VG_RC + k] / (vg[VG_DZC + k] * vg[VG_DZW + k] * rw);
+      } else {
+        let rc = vg[VG_RC + k];
+        if (k > kbf) { a = -dt * (0.5 * (kpm + kpc) + select(0.0, kLnk, k == kbf + 1u)) * vg[VG_RW + k] / (select(vg[VG_DZW + k], dEff, dEff > 0.0 && k == kbf + 1u) * vg[VG_DZC + k] * rc); }
+        let hk = select(1.0, select(select(vg[VG_HF + col], aV(i, j, k), f == 1u), aU(i, j, k), f == 0u), k == kbf);
+        if (k < NZ - 1u) { c = -dt * (0.5 * (kpc + kpn) + select(0.0, kLnk, k == kbf)) * vg[VG_RW + k + 1u] / (select(vg[VG_DZW + k + 1u], dEff, dEff > 0.0 && k == kbf) * hk * vg[VG_DZC + k] * rc); }
+      }
+      b = 1.0 - a - c;
+      if (k == kbf && f < 2u) { b += drag; }
+      if (k == kbf && f == 4u) { r += dt * sfc[sf(S_LE, col)] / (vg[VG_RC + k] * LV * vg[VG_HF + col] * vg[VG_DZC + k]); }
+      if (f == 3u) {
+        if (k < NZ - 1u) { r -= c * (vg[VG_TC + k + 1u] - vg[VG_TC + k]); }
+        if (k > kbf) { r += a * (vg[VG_TC + k] - vg[VG_TC + k - 1u]); }
+      }
+    }
+    var den = b;
+    if (k > 0u) {
+      den = b - a * cp[k - 1u];
+      r -= a * dp[k - 1u];
+    }
+    cp[k] = c / den;
+    dp[k] = r / den;
+    kpm = kpc;
+    kpc = kpn;
+  }
+  var x = dp[nl - 1u];
+  state[off + (nl - 1u) * NXY + col] = x;
+  for (var kk = i32(nl) - 2; kk >= 0; kk--) {
+    let k = u32(kk);
+    x = dp[k] - cp[k] * x;
+    state[off + k * NXY + col] = select(x, max(x, 0.0), f >= 4u);
+  }
+  if (f >= 3u) {
+    // skalary pod gruntem = wartość z pierwszej komórki nad gruntem (dla interpolacji przy zboczach)
+    // (θ', q_v: kopiujemy odchyłkę od pola docelowego, bo wypór liczy się względem niego –
+    // inaczej przy zboczach powstaje fałszywy wypór)
+    let tb = state[off + kbf * NXY + col];
+    let tf = f - 3u;
+    let dv = select(0.0, tb - tgAt(min(tf, 1u), kbf * NXY + col, P.ta1), f <= 4u);
+    for (var k = 0u; k < kbf; k++) {
+      state[off + k * NXY + col] = select(tb, dv + tgAt(min(tf, 1u), k * NXY + col, P.ta1), f <= 4u);
+    }
+  }
+}
+
 fn openThr(f: u32, i: i32, j: i32) -> u32 {
   switch f {
     case 0u: { return max(kbAt(i - 1, j), kbAt(i, j)); }
@@ -4604,6 +4911,510 @@ fn mon_day(@builtin(global_invocation_id) gid: vec3u) {
   sfc[sf(S_MDWM, col)] += select(0.0, 1.0, tx >= 20.0 && tx < 25.0);
   sfc[sf(S_MDSU, col)] += select(0.0, 1.0, tx >= 25.0 && tx < 30.0);
   sfc[sf(S_MDVH, col)] += select(0.0, 1.0, tx >= 35.0);
+}
+
+// liczba kropel chmurowych do autokonwersji (morze ~100, ląd ~250 cm⁻³ – udział wody w 5 × 5 oczkach; jak w `micro`), ^−1.79
+fn ncAutAt(col: u32) -> f32 {
+  var fwat = 0.0;
+  for (var dj = -2; dj <= 2; dj++) {
+    for (var di = -2; di <= 2; di++) {
+      fwat += select(0.0, 1.0, u32(vg[VG_VEG + cidx(i32(col % NX) + di, i32(col / NX) + dj, 0u)] + 0.5) == 10u);
+    }
+  }
+  return pow(mix(250.0, 100.0, fwat / 25.0), -1.79);
+}
+// wiatr otoczenia (pierścień) na poziomie ~1 km nad gruntem – odniesienie wciągania zależnego od ścinania (jak w `micro`)
+fn entRef(ci: i32, cj: i32, k1: u32) -> vec2f {
+  var u1 = 0.0;
+  var v1 = 0.0;
+  for (var r = 0; r < 8; r++) {
+    let o = entOff(r);
+    u1 += ucen(ci + o.x, cj + o.y, k1);
+    v1 += vcen(ci + o.x, cj + o.y, k1);
+  }
+  return vec2f(u1 * 0.125, v1 * 0.125);
+}
+
+// Mikrofizyka w dwóch jądrach (?msp=0 – jedno jądro `micro`, dawniej): część 1 – procesy w komórce (wciąganie, przemiany fazowe, krople, lód,
+// parowanie opadu…) równolegle w każdej komórce zamiast pętli po poziomach w wątku kolumny; część 2 (micro_col) – opadanie w kolumnie, opad przy
+// gruncie, prąd zstępujący. Rachunek jak w `micro`; parowanie opadu w dolnych 2 km (źródło kopuł) przez bufor cx (K mieszania – wolny po
+// diffuse, przed solverem ciśnienia)
+@compute @workgroup_size(WG)
+fn micro_loc(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let lid = lin_id(gid, nwg);
+  if (lid >= N) { return; }
+  let col = lid % NXY;
+  let k = lid / NXY;
+  let kb = kbAt(i32(col % NX), i32(col / NX));
+  if (k < kb) { return; }
+  let dt = P.dt;
+  let ci = i32(col % NX);
+  let cj = i32(col / NX);
+  let wEnt = smoothstep(300.0, 1000.0, DX);
+  var k1 = kb;
+  for (var kk = kb; kk < NZ; kk++) { if (vg[VG_ZC + kk] - zgC(col) > 1000.0) { break; } k1 = kk; }
+  var evrc = 0.0;
+  let c = k * NXY + col;
+  var thp = state[T_OFF + c];
+  var qv = max(state[QV_OFF + c], 0.0);
+  var qc = max(state[QC_OFF + c], 0.0);
+  var qi = max(state[QI_OFF + c], 0.0);
+  var qr = max(state[QR_OFF + c], 0.0);
+  var nr = max(state[NR_OFF + c], 0.0);
+  let rho = vg[VG_RC + k];
+  let pk = vg[VG_EXC + k];
+  let pres = vg[VG_PRS + k];
+  let th0 = vg[VG_TC + k];
+  var t = (th0 + thp) * pk;
+
+  let wup = 0.5 * (tmp[W_OFF + c] + tmp[W_OFF + c + NXY]);
+  if (wEnt > 0.0 && k > k1 && qc + qi > 1e-5 && wup > 0.2) {
+    var te = 0.0;
+    var qe = 0.0;
+    var ce = 0.0;
+    var ie = 0.0;
+    var ue = 0.0;
+    var ve = 0.0;
+    for (var r = 0; r < 8; r++) {
+      let o = entOff(r);
+      let cn = cidx(ci + o.x, cj + o.y, k);
+      te += tmp[T_OFF + cn];
+      qe += max(tmp[QV_OFF + cn], 0.0);
+      ce += max(tmp[QC_OFF + cn], 0.0);
+      ie += max(tmp[QI_OFF + cn], 0.0);
+      ue += ucen(ci + o.x, cj + o.y, k);
+      ve += vcen(ci + o.x, cj + o.y, k);
+    }
+    let uv1 = entRef(ci, cj, k1);
+    let dvs = length(vec2f(ue * 0.125 - uv1.x, ve * 0.125 - uv1.y));
+    // + wciąganie w prąd wstępujący na grubych siatkach (W_CU, ≥ 2–5 km): ε·w, ε = 0.1/km – bez niego przy słabym ścinaniu prąd szerokości kilku oczek prawie się nie rozcieńczał:
+    // ulewy 50–60 mm/h stojące godzinami i kropki opadu przy dużym CAPE
+    let fe = 1.0 - exp(-dt * (wEnt * 0.3 * dvs / max(0.5 * DX, 500.0) + W_CU * 1.0e-4 * wup));
+    thp += fe * (te * 0.125 - thp);
+    qv += fe * (qe * 0.125 - qv);
+    qc += fe * (ce * 0.125 - qc);
+    qi += fe * (ie * 0.125 - qi);
+    t = (th0 + thp) * pk;
+  }
+
+  // topnienie lodu chmurowego nad 0 °C, zamarzanie homogeniczne wody poniżej −38 °C
+  if (t > TFRZ && qi > 0.0) { qc += qi; thp -= LF / (CP * pk) * qi; qi = 0.0; }
+  if (t < 235.15 && qc > 0.0) { qi += qc; thp += LF / (CP * pk) * qc; qc = 0.0; }
+  t = (th0 + thp) * pk;
+
+  // Lód w chmurze mieszanej: liczba kryształków z jąder lodu zależnych od temperatury (Cooper 1986:
+  // 0.005·e^{0.304·(T0 − T)} na litr – przy −10 °C ~0.1/l, −20 °C ~2/l, −25 °C ~10/l) albo z ilości lodu
+  // już obecnego (kryształki ≤ 3e-8 kg – konwekcja, lód napływający z góry). Kryształki rosną przez dyfuzję pary
+  // (jądro depozycji niżej, tempo ∝ N·pojemność), woda paruje i odnawia parę (proces Bergerona przez nasycenie).
+  // Wcześniej tempo ∝ masie lodu: każdy ślad lodu rósł wykładniczo i przechłodzony stratus przy −8…−12 °C
+  // zamieniał się w lód i wypadał w ~1 h – zimą chmury tylko z opadem, pogodne noce nad śniegiem (−6…−8 K).
+  let nin = min(5.0 * exp(0.304 * (TFRZ - t)) / rho, 1e6);   // jądra lodu [1/kg]
+  // zamarzanie kropel na jądrach (immersyjne): w chmurze wodnej poniżej −2 °C co najmniej N_in kryształków po 1e-12 kg
+  if (t < TFRZ - 2.0 && qc > 1e-6) {
+    let fz = min(max(nin * 1e-12 - qi, 0.0), qc);
+    qc -= fz;
+    qi += fz;
+    thp += LF / (CP * pk) * fz;
+  }
+
+  // autokonwersja wody → deszcz (Khairoutdinov–Kogan, niżej) i akrecja (Kessler, postać niejawna)
+  // akrecja: śnieg (zimna warstwa) zbiera krople chmurowe ~2× słabiej niż deszcz
+  // grube siatki (≥ 2 km): woda chmurowa wolniej przechodzi w opad – oczko to wiele chmur w różnych
+  // stadiach, część kondensatu odparowuje, zanim spadnie (mniejsza wydajność opadowa „na siatce”)
+  // Autokonwersja wg Khairoutdinova i Koguta (2000): 1350·q_c^2.47·N_c^−1.79 [1/s] – zależna od liczby kropel
+  // (ląd ~250 cm⁻³, morze ~100 cm⁻³). Kessler (próg 1 g/kg, 1e-3/s) dawał ulewy 10+ mm/h z płytkich chmur
+  // orograficznych bez lodu (wierzchołek ~2 km, −6 °C) i za dużo opadu ogólnie; w powietrzu kontynentalnym
+  // ciepły deszcz zaczyna się późno i słabo – duży opad daje głęboka chmura z lodem (Bergeron, śnieg → deszcz)
+  let effg = 1.0 - 0.5 * W_CU;
+  // Zbieranie kropel (i kryształków) przez opad zależy od strumienia (masa × prędkość opadania), nie od samej masy:
+  // śnieg spada 4–5× wolniej niż deszcz, więc przy tym samym natężeniu ma w powietrzu 4–5× więcej masy – wzór
+  // Kesslera (∝ q_r^0.875) dawał mu ~2× większe zbieranie niż deszczowi i śnieżyce padały mocniej niż taki sam deszcz.
+  // Teraz dla opadu zamarzniętego współczynnik × (v_śnieg / v_deszcz)^0.875 (śnieg ~1 m/s, krupa ~2.5 m/s).
+  let rhoA = vg[VG_RC + k];
+  let fcold = clamp((TFRZ + 2.5 - t) / 3.0, 0.0, 1.0);
+  let vrA = 36.34 * pow(max(0.001 * rhoA * qr, 1e-15), 0.1364);
+  let vsA = (0.9 + 1.5 * clamp(qc / 5e-4, 0.0, 1.0)) * pow(max(1000.0 * rhoA * qr, 1e-6), 0.1);
+  let fflux = pow(clamp(vsA / max(vrA, 0.1), 0.05, 1.0), 0.875);
+  let kacc = 2.2 * mix(1.0, fflux, fcold) * effg;
+  let aut = effg * 1350.0 * pow(qc, 2.47) * ncAutAt(col);
+  let qrprod = qc - (qc - dt * aut) / (1.0 + dt * kacc * pow(max(qr, 1e-12), 0.875));
+  qc -= qrprod;
+  qr += qrprod;
+  // liczba kropel: autokonwersja tworzy krople o promieniu ~25 µm (KK2000); akrecja liczby nie zmienia
+  nr += min(dt * aut, qrprod) / M_AUT;
+  t = (th0 + thp) * pk;
+  // agregacja lodu w śnieg (Lin i in. 1983) i zbieranie lodu przez opad
+  if (qi > 0.0) {
+    // + duże kryształki to już śnieg: średnia masa ponad ~2e-9 kg (~200 µm) przechodzi w opad (τ 10 min) – przy małej
+    // liczbie kryształków (jądra lodu przy −10…−20 °C) q_i nie dochodzi do progu Lina 0.1 g/kg, a duże kryształki
+    // zostawały „chmurą” i sublimowały (zima: opad 50 → 18 mm / 40 dób)
+    let niA = max(nin, qi / 3e-8);
+    let agg = min(qi, dt * 1e-3 * exp(0.025 * (t - TFRZ)) * max(qi - 1e-4, 0.0)
+                     + max(qi - niA * 2e-9, 0.0) * (1.0 - exp(-dt / 600.0)));
+    let col_i = (qi - agg) * (1.0 - 1.0 / (1.0 + dt * 1.1 * fflux * pow(max(qr, 1e-12), 0.875)));
+    qi -= agg + col_i;
+    qr += agg + col_i;
+  }
+
+  // nasycenie względem wody: kondensacja / parowanie chmury z ciepłem (poniżej −38 °C tylko lód)
+  let qvs = qsat(t, pres);
+  var prod = (qv - qvs) / (1.0 + qvs * 4098.17 * LV / CP / ((t - 35.86) * (t - 35.86)));
+  if (t < 235.15) { prod = min(prod, 0.0); }
+  let dqc = max(prod, -qc);
+  thp += LV / (CP * pk) * dqc;
+  qv -= dqc;
+  qc += dqc;
+  t = (th0 + thp) * pk;
+
+  // depozycja i sublimacja lodu (nierównowagowo, τ ≈ 10 min); nowe kryształki tylko przy
+  // przesyceniu względem lodu (RHi > 120% poniżej −20 °C, > 145% poniżej −38 °C)
+  if (t < TFRZ) {
+    let qsi = qsat_ice(t, pres);
+    let ex = qv - qsi;
+    let den = 1.0 + qsi * LS * LS / (CP * RV * t * t);
+    if (ex > 0.0) {
+      let rhi = qv / qsi;
+      // nukleacja w czystym powietrzu przy dużym przesyceniu względem lodu (cirrusy) i depozycyjna na jądrach lodu od −8 °C
+      // przy przesyceniu > 8% (jak w schemacie Morrisona) – warstwy przesycone względem lodu (fronty, niże zimą) dają chmurę
+      // lodową i śnieg także bez nasycenia względem wody
+      if ((t < 235.15 && rhi > 1.45) || (t < 253.15 && rhi > 1.2) || (t < 265.15 && rhi > 1.08)) { qi = max(qi, nin * 1e-12); }
+      // wzrost przez dyfuzję pary: 1/τ = 4π·D·C·N·ρ·f_w – C pojemność cząstki (kula), f_w wentylacja.
+      //  • kryształki chmury: N z jąder lodu albo z ilości lodu (≤ 3e-8 kg na kryształek), 500 kg/m³, f_w 1.5 – stratus
+      //    przy −10 °C: τ rzędu doby (woda chmurowa trwa); −20 °C: ~2 h; −25 °C i niżej, konwekcja (dużo lodu): minuty;
+      //  • płatki śniegu (opad zamarznięty, liczba z rozkładu): 100 kg/m³, f_w 2 – śnieg padający z wyższych warstw przez
+      //    przechłodzoną chmurę rośnie kosztem jej wody w kilka minut (zasiewacz–karmiciel: opad z chmur frontowych);
+      //    stratus bez śniegu nad sobą trwa
+      var ri = 0.0;
+      if (qi > 1e-14) {
+        let ni = max(nin, qi / 3e-8);
+        let cap = 0.5 * pow(6.0 * qi / ni / (3.14159 * 500.0), 1.0 / 3.0);
+        ri = clamp(4.0 * 3.14159 * 2.2e-5 * cap * ni * rho * 1.5, 2.5e-6, 1.0 / 60.0);
+      }
+      var rsn = 0.0;
+      let fcs = clamp((TFRZ + 2.5 - t) / 3.0, 0.0, 1.0);
+      if (qr > 1e-9 && fcs > 0.0 && nr > 0.0) {
+        let caps = 0.5 * pow(6.0 * qr / nr / (3.14159 * 100.0), 1.0 / 3.0);
+        // (×0.5: przy pełnym tempie własny śnieg stratusu zjadał jego wodę – zima, 40 dób: zachmurzenie 39%; bez tej drogi
+        // opad 18 mm przy normie ~48; ×0.5 – 35 mm, chmury 64% (dawniej 50 mm, 54%))
+        rsn = min(4.0 * 3.14159 * 2.2e-5 * caps * nr * fcs * rho * 2.0 * 0.5, 1.0 / 60.0);
+      }
+      let rt = ri + rsn;
+      if (rt > 0.0) {
+        let dep = ex / den * (1.0 - exp(-dt * rt));
+        let ds = dep * rsn / rt;
+        qv -= dep;
+        qi += dep - ds;
+        qr += ds;
+        thp += LS / (CP * pk) * dep;
+      }
+    } else if (qi > 0.0) {
+      let sub = min(qi, -ex / den * (1.0 - exp(-dt / 600.0)));
+      qi -= sub;
+      qv += sub;
+      thp -= LS / (CP * pk) * sub;
+    }
+  }
+  t = (th0 + thp) * pk;
+
+  // udział śniegu / krupy w opadzie (płynnie w warstwie −0.5…+2.5 °C)
+  let fc = clamp((TFRZ + 2.5 - t) / 3.0, 0.0, 1.0);
+  // samozderzenia kropel (liczba maleje) i rozpad dużych (średnica > 300 µm – liczba rośnie): Seifert–Beheng, Morrison
+  nr = nrBound(qr, nr, rho);
+  if (qr > 1e-8 && nr > 0.0) {
+    let dm = 1.0 / lamR(qr, nr);
+    let ec = select(2.0 - exp(2300.0 * (dm - 300e-6)), 1.0, dm < 300e-6);
+    nr *= exp(-dt * 5.78 * ec * qr * rho * (1.0 - fc));
+    nr = nrBound(qr, nr, rho);
+  }
+  // parowanie deszczu (Morrison: dyfuzja pary z wentylacją, zależnie od rozkładu kropel) – relaksacja do nasycenia
+  let qsw = qsat(t, pres);
+  if (qr > 1e-9 && qv < qsw && fc < 1.0) {
+    let abr = 1.0 + LV * LV * qsw / (RV * CP * t * t);
+    let ep = (1.0 - fc) * rainEvapRate(qr, nr, t, pres, rho);
+    let ern = min((qsw - qv) / abr * (1.0 - exp(-dt * ep)), (1.0 - fc) * qr);
+    nr -= nr * ern / qr;
+    if (vg[VG_ZC + k] - zgC(col) < 2000.0) { evrc += ern * mlay(k, kb, col); }
+    thp -= LV / (CP * pk) * ern;
+    qv += ern;
+    qr -= ern;
+    t = (th0 + thp) * pk;
+  }
+  // sublimacja śniegu / krupy (Klemp i Wilhelmson 1978, względem lodu)
+  if (qr > 1e-9 && fc > 0.0) {
+    let qsx = qsat_ice(t, pres);
+    let rq = max(0.001 * rho * qr, 1e-15);
+    let ev = dt * ((1.6 + 124.9 * pow(rq, 0.2046)) * pow(rq, 0.525)) / (2.55e8 / (pres * qsx) + 5.4e5)
+           * (max(qsx - qv, 0.0) / (0.001 * rho * qsx));
+    let ers = min(min(fc * ev, 0.5 * max(qsx - qv, 0.0)), fc * qr);
+    nr -= nr * ers / qr;
+    thp -= LS / (CP * pk) * ers;
+    qv += ers;
+    qr -= ers;
+  }
+  // śnieg i krupa: liczba cząstek dąży do rozkładu Gunna–Marshalla (τ 5 min)
+  if (qr > 1e-9 && fc > 0.0) {
+    nr += (1.0 - exp(-dt / 300.0)) * fc * (nSnowDiag(qr, rho, clamp(qc / 5e-4, 0.0, 1.0)) - nr);
+  }
+  nr = nrBound(qr, nr, rho);
+
+  state[QV_OFF + c] = max(qv, 0.0);
+  state[QC_OFF + c] = max(qc, 0.0);
+  state[T_OFF + c] = thp;
+  state[QR_OFF + c] = max(qr, 0.0);
+  state[NR_OFF + c] = nr;
+  state[QI_OFF + c] = max(qi, 0.0);
+  // udział śniegu w opadzie: płynnie w warstwie −0.5…+2.5 °C (mokry śnieg / deszcz ze śniegiem) –
+  // przełącznik 0/1 dawał przy froncie w temperaturze ~0 °C plamki opadu wielkości oczka
+  cx[lid] = vec2f(evrc, 0.0);
+}
+
+// Mikrofizyka, część 2 (micro_col): opadanie w kolumnie, opad przy gruncie, prąd zstępujący
+@compute @workgroup_size(64)
+fn micro_col(@builtin(global_invocation_id) gid: vec3u) {
+  let col = gid.x;
+  if (col >= NXY) { return; }
+  let kb = kbAt(i32(col % NX), i32(col / NX));
+  let dt = P.dt;
+  // liczba kropel chmurowych (autokonwersja): powietrze morskie ~100 cm⁻³, kontynentalne ~250 cm⁻³ – udział wody
+  // w otoczeniu 5 × 5 oczek (płynnie przy brzegu, bez skoku opadu na linii brzegowej)
+
+  var qrc: array<f32, NZ>;
+  var qic: array<f32, NZ>;
+  var thc: array<f32, NZ>;
+  var cold: array<f32, NZ>;
+  var rime: array<f32, NZ>;
+  var vt: array<f32, NZ>;
+  var nrc: array<f32, NZ>;
+  var vn: array<f32, NZ>;
+  var evr = 0.0;                     // parowanie opadu w dolnych 2 km [kg/m²] – źródło kopuł (org_update)
+  // wciąganie zależne od ścinania (siatki 0.5–4 km, gdzie prądy wstępujące są za szerokie i same go nie robią): w chmurze,
+  // gdzie powietrze się wznosi, θ', para i kondensat zbliżają się do średniej z otoczenia (pierścień 2–3 oczka) w tempie
+  // r = c·ΔV/R – ΔV: różnica wiatru otoczenia między poziomem a ~1 km nad gruntem (prąd niesie pęd z podstawy chmury,
+  // otoczenie przewiewa przez chmurę i wciąga suche powietrze), R: promień prądu (pół oczka, ≥ 500 m). Słaby prąd w szybkim
+  // przepływie jest rozcieńczony, zanim urośnie (Weisman–Klemp: przy BRN < ~10 słabe burze są rozrywane; Peters i in. – ECAPE),
+  // silny przechodzi przez warstwę, zanim się wymiesza. Na siatkach LES (≤ 300 m) turbulencję liczy sama siatka.
+  let ci = i32(col % NX);
+  let cj = i32(col / NX);
+  // stan po micro_loc → tablice kolumny (jak po pierwszej pętli `micro`); parowanie opadu w dolnych 2 km z cx
+  for (var k = kb; k < NZ; k++) {
+    let c = k * NXY + col;
+    thc[k] = state[T_OFF + c];
+    qrc[k] = state[QR_OFF + c];
+    nrc[k] = state[NR_OFF + c];
+    qic[k] = state[QI_OFF + c];
+    cold[k] = clamp((TFRZ + 2.5 - (vg[VG_TC + k] + thc[k]) * vg[VG_EXC + k]) / 3.0, 0.0, 1.0);
+    rime[k] = clamp(state[QC_OFF + c] / 5e-4, 0.0, 1.0);
+    if (vg[VG_ZC + k] - zgC(col) < 2000.0) { evr += cx[c].x; }
+  }
+
+  // opadanie deszczu (do ~10 m/s) i śniegu (~1 m/s), "pod prąd" z podkrokami; przy przejściu
+  // opadu przez 0 °C ciepło topnienia (śnieg → deszcz chłodzi warstwę) lub zamarzania
+  let rho0 = vg[VG_RC];
+  var cmax = 0.0;
+  var ktop = -1;                     // najwyższy poziom z opadającym deszczem / śniegiem (wyżej strumienie zerowe – pętle opadania od niego)
+  for (var k = kb; k < NZ; k++) {
+    if (qrc[k] <= 1e-9) { vt[k] = 0.0; vn[k] = 0.0; continue; }
+    ktop = i32(k);
+    let rho = vg[VG_RC + k];
+    let rq = max(0.001 * rho * qrc[k], 1e-15);
+    let vr = 36.34 * pow(rq, 0.1364) * sqrt(rho0 / rho);
+    // śnieg ~1 m/s, oszroniony śnieg / krupa do ~2.5 m/s (wolniej opadający śnieg wiatr przenosi
+    // nad grzbiet – mniej opadu na nawietrznych stokach, więcej za grzbietem)
+    // + w rdzeniach burz (dużo oszronionego opadu, > 1–4 g/kg) krupa i grad spadają 3–8 m/s – wcześniej
+    // kondensat burzy zostawał w górze i szedł w kowadło zamiast spaść jako ulewa
+    let vs = (0.9 + 1.5 * rime[k] + 6.0 * rime[k] * smoothstep(1.0, 4.0, 1000.0 * qrc[k])) * pow(max(1000.0 * rho * qrc[k], 1e-6), 0.1) * sqrt(rho0 / rho);
+    // deszcz: prędkość ważona masą (dla masy) i liczbą (dla liczby kropel) z rozkładu – duże krople wyprzedzają małe
+    var vqr = vr;
+    var vnr = vr;
+    if (qrc[k] > 1e-9 && nrc[k] > 0.0) {
+      let lam = clamp(lamR(qrc[k], nrc[k]), LAM_MIN, LAM_MAX);
+      let arn = AR_R * pow(RHOSU / rho, 0.54);
+      let lb = pow(lam, BR_R);
+      vqr = min(arn * 17.837 / (6.0 * lb), 9.1);     // Γ(4 + b) / 6
+      vnr = min(arn * 0.9314 / lb, 9.1);             // Γ(1 + b)
+    }
+    vt[k] = select(0.0, mix(vqr, vs, cold[k]), qrc[k] > 1e-9);
+    vn[k] = select(0.0, mix(vnr, vs, cold[k]), qrc[k] > 1e-9);
+    cmax = max(cmax, vt[k] * dt / vg[VG_DZC + k]);
+  }
+  // liczba podkroków z twardym limitem i osłoną przed NaN: u32(NaN) albo u32(+∞) daje w WebGPU 4 294 967 295, a pętla po podkrokach
+  // (× warstwy) zawieszała wtedy kartę – Windows resetował sterownik (DXGI_ERROR_DEVICE_HUNG, zgłoszenie z Radeona RX 7900 GRE).
+  // Normalnie 1–30 podkroków (prędkość ≤ 9.1 m/s, krok ≤ 90 s, warstwa ≥ ~25 m)
+  let nsub = clamp(u32(ceil(select(0.0, cmax, cmax == cmax) / 0.8)), 1u, 64u);
+  let dts = dt / f32(nsub);
+  var acc = 0.0;
+  for (var s = 0u; s < nsub && ktop >= 0; s++) {
+    var fin = 0.0;
+    var finN = 0.0;
+    var coldAbove = 0.0;
+    for (var kk = ktop; kk >= i32(kb); kk--) {
+      let k = u32(kk);
+      let rho = vg[VG_RC + k];
+      let fout = rho * qrc[k] * vt[k];
+      let foutN = rho * nrc[k] * vn[k];
+      let m = rho * vg[VG_DZC + k];
+      qrc[k] = max(qrc[k] + dts * (fin - fout) / m, 0.0);
+      nrc[k] = max(nrc[k] + dts * (finN - foutN) / m, 0.0);
+      finN = foutN;
+      if (fin > 0.0 && coldAbove != cold[k]) {
+        // śnieg topnieje w cieplejszej warstwie (chłodzenie) albo deszcz zamarza w zimniejszej – ciepło
+        // proporcjonalne do zmiany udziału śniegu; masa komórki przy gruncie – tylko część nad gruntem (mlay: z pełną
+        // grubością cienka komórka w górach dostawała hf razy za mało ochłodzenia od topniejącego śniegu)
+        thc[k] += (cold[k] - coldAbove) * LF * fin * dts / (mlay(k, kb, col) * CP * vg[VG_EXC + k]);
+      }
+      fin = fout;
+      coldAbove = cold[k];
+    }
+    acc += fin * dts;
+  }
+  // (nad najwyższym poziomem z opadem strumienie zerowe – jak w pełnej pętli tylko przycięcie liczby kropel do ≥ 0)
+  for (var k = u32(max(ktop + 1, i32(kb))); k < NZ; k++) { nrc[k] = max(nrc[k], 0.0); }
+  // opadanie kryształków lodu chmurowego (VFI × √(ρ0/ρ): domyślnie ~0.15 m/s przy gruncie, ~0.25 m/s na 10 km – jak drobne kryształki cirrusów; ?vfi=0.4 – dawniej:
+  // ~0.65 m/s na 10 km, warstwa 1 km wypadała w ~25 min i chmur wysokich było kilka razy mniej niż w modelu synoptycznym – użytkownik: przy niżach i frontach za mało)
+  var acci = 0.0;
+  var cmi = 0.0;
+  for (var k = kb; k < NZ; k++) { cmi = max(cmi, VFI * sqrt(rho0 / vg[VG_RC + k]) * dt / vg[VG_DZC + k]); }
+  let nsi = clamp(u32(ceil(select(0.0, cmi, cmi == cmi) / 0.8)), 1u, 64u);   // (limit jak wyżej)
+  let dti = dt / f32(nsi);
+  var ktopi = -1;
+  for (var k = kb; k < NZ; k++) { if (qic[k] > 0.0) { ktopi = i32(k); } }
+  for (var s = 0u; s < nsi && ktopi >= 0; s++) {
+    var fin = 0.0;
+    for (var kk = ktopi; kk >= i32(kb); kk--) {
+      let k = u32(kk);
+      let rho = vg[VG_RC + k];
+      let fout = rho * qic[k] * VFI * sqrt(rho0 / rho);
+      qic[k] = max(qic[k] + dti * (fin - fout) / (rho * vg[VG_DZC + k]), 0.0);
+      fin = fout;
+    }
+    acci += fin * dti;
+  }
+  for (var k = kb; k < NZ; k++) {
+    let c = k * NXY + col;
+    state[T_OFF + c] = thc[k];
+    state[QR_OFF + c] = qrc[k];
+    state[NR_OFF + c] = nrBound(qrc[k], nrc[k], vg[VG_RC + k]);
+    state[QI_OFF + c] = qic[k];
+  }
+  // Prąd zstępujący pod burzą rozwiązywaną (siatki ~1–4 km, gdzie siatka oddaje go tylko częściowo; wymiana zachowawcza jak
+  // w schemacie Emanuela): pod deszczem część dolnych ~500 m zastępuje powietrze z poziomu minimum θe (1–4 km nad gruntem),
+  // sprowadzone wzdłuż wilgotnej adiabaty (nasycone parowaniem deszczu) – zimne i ubogie w energię; wypchnięte powietrze z dołu
+  // trafia na ten poziom (masa), woda do nasycenia z deszczu w kolumnie. Tempo rośnie z natężeniem (pełne od 20 mm/h, τ 20 min).
+  // Bez tego po burzy zostawało powietrze ledwie ~1 K chłodniejsze i CAPE odbudowywało się w 2–3 h („brak dziury po burzy”).
+  let rrs = acc / dt * 3600.0;
+  // (od ~0.5 km oczka, pełny od 0.75 km: przy 1 km prąd zstępujący z siatki to opadające powietrze samej burzy – pod rdzeniem
+  // 97 mm/h ciepłe o 1–3 K i wilgotne, przy gruncie tylko ~0.5 K chłodniej niż otoczenie)
+  let wDD = smoothstep(250.0, 750.0, DX) * (1.0 - smoothstep(4000.0, 8000.0, DX));
+  if (wDD > 0.0 && rrs > 1.0) {
+    let zg = zgC(col);
+    var kmn = kb;
+    var temn = 1e9;
+    var qmn = 0.0;
+    for (var k = kb; k < NZ; k++) {
+      let za = vg[VG_ZC + k] - zg;
+      if (za < 1000.0) { continue; }
+      if (za > 4000.0) { break; }
+      // źródło: powietrze środkowej troposfery z otoczenia burzy (pierścień 2–3 oczka), wciągane w strefę opadu – nie wnętrze
+      // chmury w tej kolumnie (tam θe jak w prądzie wstępującym: burze 1 km – θe kolumny ~332 K, otoczenia ~318 K na 3 km)
+      var th = 0.0;
+      var qq = 0.0;
+      for (var r = 0; r < 8; r++) {
+        let o = entOff(r);
+        let cn = cidx(ci + o.x, cj + o.y, k);
+        th += tmp[T_OFF + cn];
+        qq += max(tmp[QV_OFF + cn], 0.0);
+      }
+      th = vg[VG_TC + k] + 0.125 * th;
+      qq *= 0.125;
+      let te = th * exp(LV * qq / (CP * th * vg[VG_EXC + k]));
+      if (te < temn) { temn = te; kmn = k; qmn = qq; }
+    }
+    if (kmn > kb && temn < 1e8) {
+      // τ 10 min przy ≥ 20 mm/h (było 20 min – burza przechodzi nad oczkiem w 10–15 min i kopuła ledwie powstawała)
+      let f = wDD * min(rrs / 20.0, 1.0) * dt / 600.0;
+      // deszcz dostępny pod poziomem źródła [kg/m²]
+      var rain = 0.0;
+      for (var k = kb; k < kmn; k++) { rain += mlay(k, kb, col) * state[QR_OFF + k * NXY + col]; }
+      var mbl = 0.0;
+      var thb = 0.0;
+      var qb = 0.0;
+      var need = 0.0;
+      var tdd: array<f32, 8>;
+      var qdd: array<f32, 8>;
+      var nb = 0u;
+      for (var k = kb; k < NZ; k++) {
+        if (vg[VG_ZC + k] - zg > 500.0 || nb >= 8u) { break; }
+        let c = k * NXY + col;
+        let pk = vg[VG_EXC + k];
+        let pr = vg[VG_PRS + k];
+        // temperatura na wilgotnej adiabacie θe = θe_min przy ciśnieniu poziomu (Newton)
+        var tt = (vg[VG_TC + k] + state[T_OFF + c]) * pk;
+        for (var it = 0; it < 6; it++) {
+          let qs = qsat(tt, pr);
+          let fe = tt / pk * exp(LV * qs / (CP * tt)) - temn;
+          let qs2 = qsat(tt + 0.1, pr);
+          let d = ((tt + 0.1) / pk * exp(LV * qs2 / (CP * (tt + 0.1))) - (fe + temn)) / 0.1;
+          tt -= fe / max(d, 1e-3);
+        }
+        tdd[nb] = tt;
+        qdd[nb] = qsat(tt, pr);
+        let m = mlay(k, kb, col);
+        mbl += m;
+        thb += m * state[T_OFF + c];
+        qb += m * max(state[QV_OFF + c], 0.0);
+        need += m * max(qdd[nb] - qmn, 0.0);
+        nb++;
+      }
+      // ograniczenie: woda do nasycenia prądu tylko z dostępnego deszczu
+      let fr = min(f, 0.5 * rain / max(need, 1e-9));
+      if (fr > 0.0 && mbl > 0.0) {
+        var i = 0u;
+        for (var k = kb; k < kb + nb; k++) {
+          let c = k * NXY + col;
+          let pk = vg[VG_EXC + k];
+          let thdd = tdd[i] / pk - vg[VG_TC + k];
+          if (thdd < state[T_OFF + c]) {
+            state[T_OFF + c] += fr * (thdd - state[T_OFF + c]);
+            state[QV_OFF + c] += fr * (qdd[i] - max(state[QV_OFF + c], 0.0));
+          }
+          i++;
+        }
+        // powietrze wypchnięte z dołu na poziom źródła (masa i energia)
+        let cm = kmn * NXY + col;
+        let mm = vg[VG_RC + kmn] * vg[VG_DZC + kmn];
+        let a = min(fr * mbl / mm, 0.5);
+        state[T_OFF + cm] += a * (thb / mbl - state[T_OFF + cm]);
+        state[QV_OFF + cm] += a * (qb / mbl - max(state[QV_OFF + cm], 0.0));
+        // woda zużyta na nasycenie prądu – z deszczu pod poziomem źródła (proporcjonalnie), liczba kropel w tej samej proporcji
+        let used = fr * need;
+        let sc = max(1.0 - used / max(rain, 1e-9), 0.0);
+        for (var k = kb; k < kmn; k++) {
+          let c = k * NXY + col;
+          state[QR_OFF + c] *= sc;
+          state[NR_OFF + c] *= sc;
+        }
+      }
+    }
+  }
+  // opad przy gruncie: śnieg, gdy w najniższej warstwie poniżej ~1 °C
+  let tb = tPhase(col, kb, thc[kb], thc[kb + 1u]);
+  let fsnow = snowFrac(col, kb, tb);
+  let tot = PR_SCALE * (acc + acci);
+  sfc[sf(S_PR, col)] = tot / dt * 3600.0;                // [mm/h]
+  sfc[sf(S_PSN, col)] = PR_SCALE * (fsnow * acc + acci) / dt * 3600.0;
+  addPacc(col, tot, PR_SCALE * (fsnow * acc + acci));   // [mm]
+  sfc[sf(S_EVR, col)] = evr;
+  // skalary pod gruntem = wartości z pierwszej komórki nad gruntem
+  for (var k = 0u; k < kb; k++) {
+    let c = k * NXY + col;
+    let b = kb * NXY + col;
+    state[T_OFF + c] = state[T_OFF + b] - tgAt(0u, b, P.ta1) + tgAt(0u, c, P.ta1);
+    state[QV_OFF + c] = max(state[QV_OFF + b] - tgAt(1u, b, P.ta1) + tgAt(1u, c, P.ta1), 0.0);
+    state[QC_OFF + c] = state[QC_OFF + b];
+    state[QI_OFF + c] = state[QI_OFF + b];
+    state[QR_OFF + c] = state[QR_OFF + b];
+    state[NR_OFF + c] = state[NR_OFF + b];
+  }
 }
 
 // ======================= Rzut ciśnienia =======================

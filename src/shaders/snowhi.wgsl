@@ -105,7 +105,12 @@ fn snow_hi(@builtin(global_invocation_id) gid: vec3u) {
     sw += ws[k] * max(sAt(S_SW, c), 0.0);
   }
   let fsc = select(clamp((TK0 + 1.0 - tc30) / 2.0, 0.0, 1.0), dS / max(dP, 1e-9), okS && dP > 1e-6);
-  let fs = clamp(fsc - dT30 / 2.0, 0.0, 1.0);
+  // udział w punkcie: temperatura „równoważna” udziału oczka na rampie −1…+1 °C przesunięta o różnicę temperatury punkt − grunt modelu.
+  // Przy samym deszczu (0) albo samym śniegu (1) w oczku temperatura równoważna to prawdziwa temperatura oczka (co najmniej / najwyżej
+  // brzeg rampy) – dawniej przesuwany był sam udział (fsc − dT/2): przy deszczu w oczku i +8 °C punkt 300 m wyżej (−2 K) dostawał 100%
+  // śniegu – w czasie powodzi IX 2024 20–60 cm na grzbietach Sudetów przy braku śniegu w modelu (użytkownik)
+  let teq = select(select(TK0 + 1.0 - 2.0 * fsc, min(tc30, TK0 - 1.0), fsc >= 0.999), max(tc30, TK0 + 1.0), fsc <= 0.001);
+  let fs = clamp((TK0 + 1.0 - (teq + dT30)) / 2.0, 0.0, 1.0);
   let dsn = dP * fs;
   let rain = dP - dsn;
   let tp = t2 + dT2;                                       // T 2 m w punkcie [°C]

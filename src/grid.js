@@ -453,6 +453,8 @@ export function wgslHeader(c, grid) {
   lines.push(`const FRW: f32 = ${f(qnum('frw', 1))};`);
   // pełne unoszenie pary z modelu pomniejszone o wznoszenie, które domena robi sama (?lwd=0 – dawniej pełne zawsze)
   lines.push(`const LWD: f32 = ${f(qnum('lwd', 1))};`);
+  // górna granica mnożnika pełnego unoszenia przy opadaniu domeny (cień opadowy za górami; 1 – dawniej)
+  lines.push(`const LWX: f32 = ${f(qnum('lwx', 1))};`);
   // pełne unoszenie pary wygaszane w warstwach nasyconych celu (?sfm=0 – dawniej; sim.wgsl lsTend)
   lines.push(`const SFM: f32 = ${f(qnum('sfm', 1))};`);
   // ciśnienie na mapie z zaburzeniem od domeny (?psd=0 – tylko duża skala; sim.wgsl lbc_apply)
@@ -471,6 +473,8 @@ export function wgslHeader(c, grid) {
   lines.push(`const WDP: f32 = ${f(qnum('wdp', 1))};`);
   // rodzaj opadu przy gruncie z warstw, przez które spada (Bourgouin 2000; 0 – dawniej: z temperatury ~30 m nad gruntem, −1…+1 °C; sim.wgsl snowFracB)
   lines.push(`const BGN: f32 = ${f(qnum('bgn', 1))};`);
+  // adwekcja sześciu skalarów komórki jednym wątkiem (0 – każdy skalar osobnym wątkiem, dawniej; sim.wgsl advectScalars)
+  lines.push(`const ADV6: f32 = ${f(qnum('adv6', 1))};`);
   // cyklony tropikalne – drobne jądro w celu (sim.wgsl tgt_build): kształt profilu Hollanda B = TCB0 + 0.009·Δp [hPa], mnożnik wiatru wiru, ?tcj=0 – bez jądra (wir modelu synoptycznego)
   lines.push(`const TCB0: f32 = ${f(qnum('tcb', 1.4))};`, `const TCV: f32 = ${f(qnum('tcvw', 1))};`, `const TCSZ: f32 = ${f(qnum('tcsz', 0))};`, `const TCJ: f32 = ${f(qnum('tcj', 1))};`,
     `const TCN: f32 = ${f(qnum('tcn', 0.3))};`);

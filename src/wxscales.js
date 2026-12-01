@@ -1,25 +1,24 @@
-// Skale kolorów – klasy progowe [od wartości → kolor]: temperatura i punkt rosy, suma opadu, pokrywa śnieżna (cm) – z obrazków
-// użytkownika; wiatr (km/h), natężenie opadu i CAPE – jak na WX Charts (wxcharts.com); uskok wiatru, SRH i SCP – jak na Meteologix
+// Skale kolorów – klasy progowe [od wartości → kolor]: suma opadu, pokrywa śnieżna (cm) – z obrazków użytkownika; temperatura
+// i punkt rosy (z pikseli obrazka WX Charts), wiatr (km/h), natężenie opadu i CAPE – jak na WX Charts (wxcharts.com); uskok wiatru, SRH i SCP – jak na Meteologix
 // (obrazki użytkownika). Jedna definicja dla mapy (WGSL), legend (CSS) i map rysowanych na CPU (mapa synoptyczna).
 // step: true – klasy stałe (jeden kolor w klasie, jak na Meteologix); bez – kolor płynnie między progami (kolor progu = kolor klasy).
 
 const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
 
 export const WXS = [
-  // temperatura – skala z obrazka użytkownika (X 2026): klasy po 1 °C od −30 do 39 °C (części klas o tym samym kolorze), na skrajach
-  // szersze (−42…−30 co 2 °C, 39…44 co 5/3, 44…50 co 2); kolory odczytane z pikseli obrazka
-  { key: 'temp', unit: '°C', tk: [-30, -24, -18, -12, -6, 0, 6, 12, 18, 24, 30, 36, 44],
-    t: [-42, -40, -38, -36, -34, -32, -30, -29, -28, -27, -26, -25, -24, -23, -22, -21, -20, -19, -18, -17, -16, -15, -14, -13, -12, -11,
-       -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-       16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40.67, 42.33,
-       44, 46, 48, 50],
-    c: ['#ff6eff', '#ff46f8', '#f627eb', '#e522de', '#d41dd1', '#c318c4', '#b414b9', '#a510ae', '#960ca3', '#870898', '#78048d', '#4b007f',
-      '#4b007f', '#4b007f', '#4b007f', '#4b007f', '#00397f', '#00397f', '#00397f', '#00397f', '#00528f', '#0062af', '#0072cf', '#0082ef',
-      '#1392ff', '#259aff', '#49acff', '#5bb4ff', '#6dbcff', '#7fc4ff', '#9ad0ff', '#9ad0ff', '#9ad0ff', '#b5dcff', '#c7e4ff', '#d9ecff',
-      '#b1f1d6', '#95dfbc', '#87d3ab', '#62af88', '#4a9775', '#07a127', '#08b30f', '#21bb0e', '#39c20c', '#52ca0b', '#84d908', '#9ce106',
-      '#b5e805', '#cef003', '#e6f702', '#f3fb01', '#ebe816', '#f4cb0b', '#f4cb0b', '#f4cb0b', '#f4a20b', '#f47a0b', '#f47a0b', '#f47a0b',
-      '#f4520b', '#e83709', '#dc2708', '#c41a0a', '#b51111', '#b51111', '#8c0000', '#780000', '#640000', '#8c3232', '#b46464', '#c87878',
-      '#f0a0a0', '#ffb4b4', '#ffc8c8', '#ffdcdc', '#fff0f0', '#e2e2e2', '#c5c5c5', '#a8a8a8', '#8a8a8a', '#6d6d6d'] },
+  // temperatura – skala WX Charts (obrazek użytkownika: mapa ICON-EU z wxcharts.com, 29 XI 2026): 100 klas po 1 °C od −50 do 49 °C,
+  // kolory odczytane z pikseli paska legendy (mediana środka klasy, pasek 11 px na klasę); podpisy co 6 °C jak na WX Charts (−50, −47…)
+  { key: 'temp', unit: '°C', tk: [-44, -38, -32, -26, -20, -14, -8, -2, 4, 10, 16, 22, 28, 34, 40],
+    t: Array.from({ length: 100 }, (_, k) => k - 50),
+    c: ['#fbc49b', '#e6ad90', '#cd9882', '#b78378', '#9b7269', '#845d60', '#6d4755', '#563549', '#401e3e', '#2a0a32', '#2a0229', '#2f0433',
+      '#360a37', '#3d0d3d', '#471044', '#4e1250', '#541858', '#5d1a5e', '#652065', '#6f236f', '#8d368c', '#944494', '#9f549d', '#a564a3',
+      '#ab74ae', '#b482b6', '#bc92bd', '#c6a3c4', '#ccb3cb', '#d5c3d4', '#c7cad0', '#b2b7c6', '#9ea3bb', '#898fb1', '#757ba6', '#5f689c',
+      '#48548d', '#344182', '#1f2d76', '#09196a', '#162d72', '#27437d', '#38578c', '#486e9a', '#5a85a7', '#6b99b5', '#7bb2c4', '#8fc5d2',
+      '#9fdcde', '#aef2ec', '#7ecda9', '#72c29b', '#69b78d', '#62ac80', '#57a371', '#4d9c62', '#429053', '#398947', '#307d39', '#257428',
+      '#1b6919', '#2e741d', '#438224', '#588d2b', '#6e9a31', '#84a836', '#98b33a', '#adc141', '#c5cd44', '#dad84c', '#efe654', '#e5d149',
+      '#e0b944', '#d4a53c', '#c99034', '#c07c31', '#b96328', '#ae4f24', '#a6381c', '#9d2414', '#84170c', '#7b140c', '#731309', '#6b1009',
+      '#610e06', '#5a0b06', '#510905', '#4c0502', '#410403', '#390100', '#2d0909', '#432320', '#593d38', '#6f5653', '#856f69', '#9b8a80',
+      '#b2a499', '#c8bdb2', '#ded6cb', '#f3f1e4'] },
   { key: 'wind', unit: 'km/h',
     t: [0, 9, 19, 28, 37, 46, 56, 65, 74, 83, 93, 102, 111, 120, 130, 139, 148, 157, 167, 176, 185, 194, 204, 213, 222, 231, 241, 259],
     c: ['#e4f0fa', '#a8d0f0', '#7090d8', '#5a3a9a', '#3a9a3a', '#a8d040', '#f0e030', '#f0a020', '#e84020', '#b01818', '#781838',
@@ -68,9 +67,10 @@ export const WXS = [
     t: [-2.5, 0, 2.5, 5, 7.5, 10, 12.5, 15, 17.5, 20, 22.5, 25, 27.5, 30, 32.5, 35, 37.5, 40, 42.5, 45, 47.5, 50, 52.5, 55, 57.5, 60, 62.5, 65, 67.5],
     c: ['#ffffff', '#f3eaf8', '#e3d6ea', '#ccc3d5', '#b1b1bb', '#9095a8', '#6c739e', '#48529b', '#232f9f', '#0b47c9', '#0b81fc', '#449ae8',
       '#7cb2d6', '#b4cbc3', '#ece3af', '#e8cb7c', '#e2b347', '#db971d', '#c8691d', '#b53a1e', '#b72428', '#d73643', '#ef3378', '#d21bd2', '#db48db', '#e475e4', '#eda2ed', '#f6d1f6', '#fffeff'] },
-  // uskok wiatru 0–6 i 0–1 km [m/s] – skala Meteologix z obrazka użytkownika (XI 2026): klasy stałe, kolory odczytane z pikseli;
-  // podziałka – co druga granica klas (na Meteologix podpisy na zmianę nad i pod paskiem)
-  { key: 'shear', unit: 'm/s', step: true, tk: [10, 20, 30, 40, 60, 80, 100],
+  // uskok wiatru 0–6 i 0–1 km [węzły] – skala Meteologix z obrazka użytkownika (XI 2026): klasy stałe, kolory odczytane z pikseli;
+  // podziałka – co druga granica klas (na Meteologix podpisy na zmianę nad i pod paskiem). Progi są w węzłach (użytkownik; wcześniej
+  // brane jako m/s – mapa ~2× za blada): pole modelu w m/s, render.wgsl przelicza je na węzły przed paletą; legenda w kt w obu układach jednostek
+  { key: 'shear', unit: 'kt', step: true, tk: [10, 20, 30, 40, 60, 80, 100],
     t: [0, 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90, 100, 120],
     c: ['#ffffff', '#d3ecff', '#6eb6ff', '#0182ff', '#148f1f', '#1acd04', '#67ef07', '#fff72e', '#eade04', '#ff7d2a', '#f71d55', '#b3050f',
       '#c200ff', '#e169ff', '#ecabff', '#f3e1f8'] },

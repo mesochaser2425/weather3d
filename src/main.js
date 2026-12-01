@@ -14,6 +14,7 @@ const radarColor = (r) => wxColor('prate', r);
 import { drawProfile, drawMeteogram, newView, attachView, MET_L, MET_R } from './profile.js';
 import { analyzeSounding, renderSounding } from './sounding.js';
 import { createStations, dirName, rhOf } from './stations.js';
+import { fetchBorders, createBorders } from './borders.js';
 import { toD, fromD, unitD, nD, fm, fT, fdT, fmH, fmZ, fmDx, fmVis, rnd, isImp, setImp, onUnits } from './units.js';
 import { MANIP_RAIN, MANIP_VAR, fmtT, fmtX, nearest, manipQuery, seg, segAt } from './manip.js';
 import { packRun, openRun, jsonPack, jsonUnpack, stashRun, stashedRun, clearStash, resumeUrl } from './runfile.js';
@@ -81,6 +82,10 @@ async function init() {
   const CFGV = { ...CFG, NX: NXV, NY: NYV };
   const L_KM = NXD * CFG.DX / 1000;          // bok widocznej mapy W–E [km]
   const LY_KM = NYD * CFG.DY / 1000;         // bok S–N [km]
+  // pędzel terenu: promień [km] w ukrytym polu „brush” (stan, link); zakres suwaka (logarytmiczny) wg wielkości mapy – od pół oczka (lo)
+  // do pędzla o średnicy połowy mapy (hi, promień ¼ dłuższego boku). Dawniej suwak 0.5–6 km – przy oczku 7.5 km mniej niż jedno oczko
+  const BR = { lo: 0.5 * CFG.DX / 1000, hi: 0.25 * Math.max(L_KM, LY_KM) };
+  const brushKm = () => Math.min(BR.hi, Math.max(BR.lo, num('brush') || BR.lo));
 
   // --- UI: listy wyboru ---
   for (const [k, a] of Object.entries(AIRMASSES)) $('airmass').add(new Option(a.name, k));
@@ -173,7 +178,7 @@ async function init() {
   // sterownik 2025) trwało to tak długo, że strażnik Chrome zabijał proces GPU (RESULT_CODE_HUNG, „Instance dropped” w getCompilationInfo).
   // Tylko jądra używane w tej konfiguracji (nieużywane, np. FFT przy linii z dużym czynnikiem pierwszym, mogłyby się nie skompilować);
   // pominięte w liście tworzy dalej pipe() – synchronicznie
-  const SIM_ENTRIES = ['surface', 'route', 'front_phi', 'advect', 'mass_sum', 'mass_scale', 'mass_apply', 'lbc_apply', 'turb_k', 'diffuse', 'micro',
+  const SIM_ENTRIES = ['surface', 'route', 'front_phi', 'advect', 'mass_sum', 'mass_scale', 'mass_apply', 'lbc_apply', 'turb_k', 'diffuse', 'diffuse_rhs', 'diffuse_col', 'micro', 'micro_loc', 'micro_col',
     'cumulus', 'org_update', 'cu_spread', 'cg_init', 'tridiag', 'phi_add', 'project', 'cg_ap', 'cg_alpha', 'cg_xr', 'cg_beta', 'cg_p', 'cg_rz0',
     'stats_k', 'tgt_build', 'tgt_div', 'tgt_lam', 'tgt_proj', 'init_state', 'level_means', 'mon_day', 'mon_abs',
     ...(CFG.OPEN ? ['lbc_means'] : []), ...(CFG.DX > 400 ? ['lap4'] : []), ...(CFG.LITE ? ['lite_storm', 'lite_col'] : []),
@@ -187,10 +192,10 @@ async function init() {
   // Sekwencje dyspozycji jednego kroku: płaski teren (rozwiązanie dokładne) i z terenem (CG)
   const K = (e, total, wg) => ({ n: e, p: pipe(e), g: groups(total, wg) });
   const one = (e) => ({ n: e, p: pipe(e), g: [1, 1] });
-  const head = [K('surface', NXY, 64), K('route', NXY, 64), K('front_phi', NF), K('advect', STATE_LEN),
+  const head = [K('surface', NXY, 64), K('route', NXY, 64), K('front_phi', NF), K('advect', new URLSearchParams(location.search).get('adv6') === '0' ? STATE_LEN : 2 * N + NW + N),
     K('mass_sum', N), one('mass_scale'), K('mass_apply', 4 * N),        // korekta masy wilgoci
     ...(CFG.OPEN ? [{ n: 'lbc_means', p: pipe('lbc_means'), g: [4 * CFG.MEB + 2 * NZ, 1] }] : []), K('lbc_apply', NXY, 64),   // brzegi, duża skala
-    K('turb_k', N), ...(CFG.DX > 400 ? [K('lap4', 4 * N)] : []), K('diffuse', 9 * NXY, 64), K('micro', NXY, 64),
+    K('turb_k', N), ...(CFG.DX > 400 ? [K('lap4', 4 * N)] : []), ...(new URLSearchParams(location.search).get('dsp') === '0' ? [K('diffuse', 9 * NXY, 64)] : [K('diffuse_rhs', 9 * NW), K('diffuse_col', 9 * NXY, 64)]), ...(new URLSearchParams(location.search).get('msp') === '0' ? [K('micro', NXY, 64)] : [K('micro_loc', N), K('micro_col', NXY, 64)]),
     K('cumulus', NXY, 64), K('org_update', NXY, 64), K('cu_spread', NXY, 64),   // konwekcja parametryzowana (głęboka ≥ 2 km, płytka ≥ 0.5 km); zawsze CAPE
     K('cg_init', N)];
   // prekondycjoner (solver bez terenu): szybka transformata Fouriera w pamięci współdzielonej (linia na grupę),
@@ -266,6 +271,153 @@ async function init() {
     });
     return { ...v, ctx, ubuf, bg };
   });
+
+  // ---- Powtórka (pasek pod mapą): co termin (30 min) pola przy gruncie, z których korzystają mapy i dymek – widoczna część domeny, po dwa
+  // jako f16 w jednym u32 (pack2x16float, dokładność ~0.05% wartości; ciśnienie i temperatura gruntu z przesunięciem) – do pamięci RAM
+  // przeglądarki, tylko tej karty: znika przy zamknięciu, odświeżeniu i restarcie (nic na dysk). Suwak pokazuje zapisaną chwilę zamiast
+  // bieżącej: mapa czyta wtedy kopię pól (pbBuf – zapisane pola, reszta z chwili wejścia w powtórkę), działają wszystkie warstwy przy gruncie,
+  // przybliżanie i dymek; widok 3D i przekroje pionowe – bieżące (potrzebują całej atmosfery). Symulacja liczy dalej. Starsze zapisy rzedną
+  // (30 min do 2 dób, 1 h do 7, 3 h do 30, dalej 6 h), całość ≤ ~1 GB (najstarsze wypadają).
+  const PB_F = ['T2', 'TD2', 'TMAX', 'TMIN', 'TS', 'PR', 'PSN', 'PACC', 'PBASE', 'PRCG', 'PRCUS', 'PRK', 'DBZ', 'DBZC', 'FLASH', 'HAIL', 'U10', 'GUST',
+    'UA', 'VA', 'PSL', 'CAPE', 'CAPES', 'MUCAPE', 'MUCAPES', 'MUEL', 'SHU', 'SHV', 'SHR01', 'SRH03', 'SRH01', 'LIFT', 'ORG', 'ORGB', 'SMODE', 'FRT', 'FRI',
+    'COVER', 'COVC', 'LWP', 'LWPC', 'LWPA', 'CLL', 'CLM', 'CLH', 'CULS', 'CUBS', 'CUTS', 'CWU', 'CWV', 'TB', 'TBS', 'TBWV', 'VIS', 'PHEN', 'PBLH',
+    'H', 'LE', 'SW', 'SUNH', 'W', 'SM1', 'SM2', 'SM3', 'GRN', 'TPH', 'SND', 'SWE', 'ICE', 'QOUT'].filter((n) => S[n] !== undefined);
+  if (PB_F.length % 2) PB_F.push(PB_F[PB_F.length - 1]);
+  const PB_OFF = PB_F.map((n) => (n === 'PSL' ? 1000 : n === 'TS' ? 273.15 : 0));
+  const PB_K = Object.fromEntries(PB_F.map((n, k) => [n, k]).reverse());
+  const PB_NP = PB_F.length / 2, PB_NV = NXD * NYD, PB_BYTES = PB_NP * PB_NV * 4;
+  const PB_CAP = Math.min(1.5e9, Math.max(256e6, (navigator.deviceMemory || 8) * 128e6));
+  // suma opadu zapisywana jako suma okresu z mapy (PACC − PBASE: f16 nie utrzyma różnicy dwóch dużych liczników), PBASE = 0
+  const pbModule = device.createShaderModule({ label: 'replay', code: `
+const NXY: u32 = ${NXY}u; const NX: u32 = ${NX}u; const MG: u32 = ${MG}u; const NXD: u32 = ${NXD}u; const NYD: u32 = ${NYD}u;
+const NV: u32 = ${PB_NV}u; const NP: u32 = ${PB_NP}u; const SPACC: u32 = ${S.PACC}u; const SPBASE: u32 = ${S.PBASE}u;
+var<private> FL: array<u32, ${PB_F.length}> = array<u32, ${PB_F.length}>(${PB_F.map((n) => `${S[n]}u`).join(', ')});
+var<private> FO: array<f32, ${PB_F.length}> = array<f32, ${PB_F.length}>(${PB_OFF.map((x) => x.toFixed(2)).join(', ')});
+@group(0) @binding(0) var<storage, read> sfc: array<f32>;
+@group(0) @binding(1) var<storage, read_write> pk: array<u32>;
+@group(0) @binding(2) var<storage, read> pki: array<u32>;
+@group(0) @binding(3) var<storage, read_write> pb: array<f32>;
+fn val(k: u32, c: u32) -> f32 {
+  let f = FL[k];
+  if (f == SPACC) { return sfc[SPACC * NXY + c] - sfc[SPBASE * NXY + c]; }
+  if (f == SPBASE) { return 0.0; }
+  return sfc[f * NXY + c] - FO[k];
+}
+@compute @workgroup_size(64)
+fn pack(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x + g.y * 4194240u;
+  if (i >= NP * NV) { return; }
+  let p = i / NV; let v = i % NV;
+  let c = (v / NXD + MG) * NX + v % NXD + MG;
+  pk[i] = pack2x16float(vec2f(val(2u * p, c), val(2u * p + 1u, c)));
+}
+@compute @workgroup_size(64)
+fn unpack(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x + g.y * 4194240u;
+  if (i >= NP * NXY) { return; }
+  let p = i / NXY; let c = i % NXY;
+  let ci = clamp(i32(c % NX) - i32(MG), 0, i32(NXD) - 1);
+  let cj = clamp(i32(c / NX) - i32(MG), 0, i32(NYD) - 1);
+  let w = unpack2x16float(pki[p * NV + u32(cj) * NXD + u32(ci)]);
+  pb[FL[2u * p] * NXY + c] = w.x + FO[2u * p];
+  pb[FL[2u * p + 1u] * NXY + c] = w.y + FO[2u * p + 1u];
+}` });
+  const [pbPackP, pbUnpackP] = await Promise.all(['pack', 'unpack'].map((e) => device.createComputePipelineAsync({ layout: 'auto', compute: { module: pbModule, entryPoint: e } })));
+  const pbPack = buf(PB_BYTES, U.STORAGE | U.COPY_SRC, 'pbPack'), pbIn = buf(PB_BYTES, U.STORAGE | U.COPY_DST, 'pbIn');
+  const pb = { list: [], on: false, t: 0, gen: 0, chain: Promise.resolve(), buf: null, bg: null, unBG: null, filled: false,
+    packBG: device.createBindGroup({ layout: pbPackP.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: sfcBuf } }, { binding: 1, resource: { buffer: pbPack } }] }) };
+  const pbOn = () => pb.on && !v3.on;
+  const f16 = (h) => { const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, m = h & 1023; return e === 0 ? s * m * 2 ** -24 : e === 31 ? (m ? NaN : s * Infinity) : s * (1 + m / 1024) * 2 ** (e - 15); };
+  // wartość pola w wybranej zapisanej chwili (dymek); undefined – na żywo albo pole spoza zapisu
+  function pbVal(n, col) {
+    if (!pbOn() || PB_K[n] === undefined) return undefined;
+    const s = pb.list.find((x) => x.t === pb.t);
+    if (!s) return undefined;
+    const k = PB_K[n], i = Math.min(NXD - 1, Math.max(0, col % NX - MG)), j = Math.min(NYD - 1, Math.max(0, Math.floor(col / NX) - MG));
+    const w = s.a[(k >> 1) * PB_NV + j * NXD + i];
+    return f16(k & 1 ? w >>> 16 : w & 0xffff) + PB_OFF[k];
+  }
+  // co termin (advanceDriver): spakowanie pól na GPU, odczyt do RAM (kolejno, łańcuchem)
+  function pbTerm() {
+    const t = sim.time, enc = device.createCommandEncoder(), gg = groups(PB_NP * PB_NV, 64);
+    const pass = enc.beginComputePass(); pass.setPipeline(pbPackP); pass.setBindGroup(0, pb.packBG); pass.dispatchWorkgroups(gg[0], gg[1]); pass.end();
+    const rb = buf(PB_BYTES, U.MAP_READ | U.COPY_DST, 'pbRead'), gen = pb.gen;
+    enc.copyBufferToBuffer(pbPack, 0, rb, 0, PB_BYTES);
+    device.queue.submit([enc.finish()]);
+    pb.chain = pb.chain.then(async () => {
+      await rb.mapAsync(GPUMapMode.READ);
+      const a = new Uint32Array(rb.getMappedRange().slice(0));
+      rb.unmap(); rb.destroy();
+      if (gen === pb.gen) pbAdd(t, a);
+    }).catch((e) => console.warn('replay read', e));
+  }
+  // nowy zapis: rzednięcie starszych (odstęp wg wieku) i limit pamięci (najstarsze wypadają); wybrana chwila zostaje
+  function pbAdd(t, a) {
+    pb.list = pb.list.filter((x) => x.t !== t);
+    pb.list.push({ t, a });
+    const step = (age) => (age <= 2 * 86400 ? 1 : age <= 7 * 86400 ? 2 : age <= 30 * 86400 ? 6 : 12);
+    pb.list = pb.list.filter((x) => (pb.on && x.t === pb.t) || Math.round(x.t / 1800) % step(t - x.t) === 0);
+    while (pb.list.length > 2 && pb.list.length * PB_BYTES > PB_CAP) {
+      const k = pb.on && pb.list[0].t === pb.t ? 1 : 0;
+      pb.list.splice(k, 1);
+    }
+    pbUi();
+  }
+  function pbClear() {
+    pb.list = []; pb.gen++; pb.on = false; pb.filled = false;
+    pbUi();
+  }
+  // podpis chwili: jak zegar (czas słoneczny)
+  function pbLbl(t) {
+    const hm = (h, m) => `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    const ck = clock(t);
+    return `${dateFromDoy(sim.year, ck.doy)} ${hm(Math.floor(ck.hour), Math.floor((ck.hour % 1) * 60 + 1e-6))}`;
+  }
+  // wybrana zapisana chwila → kopia pól dla mapy
+  function pbShow(i) {
+    const s = pb.list[i];
+    if (!s) { pbLive(); return; }
+    if (!pb.buf) {
+      pb.buf = buf(sfcBuf.size, U.STORAGE | U.COPY_DST, 'pbSfc');
+      pb.bg = device.createBindGroup({
+        layout: renderLayout,
+        entries: [...[views[0].ubuf, vgBuf, stateBuf, workBuf, pb.buf, demHiBuf, vegHiBuf].map((b, k) => ({ binding: k, resource: { buffer: b } })),
+          { binding: 7, resource: noiseTex.createView() }, { binding: 8, resource: sRepMip }, { binding: 9, resource: { buffer: snowHiBuf } }],
+      });
+      pb.unBG = device.createBindGroup({ layout: pbUnpackP.getBindGroupLayout(0), entries: [{ binding: 2, resource: { buffer: pbIn } }, { binding: 3, resource: { buffer: pb.buf } }] });
+    }
+    pb.on = true; pb.t = s.t;
+    device.queue.writeBuffer(pbIn, 0, s.a);
+    const enc = device.createCommandEncoder();
+    // pola spoza zapisu (np. analizy okresów) – z chwili wejścia w powtórkę
+    if (!pb.filled) { enc.copyBufferToBuffer(sfcBuf, 0, pb.buf, 0, sfcBuf.size); pb.filled = true; }
+    const gg = groups(PB_NP * NXY, 64), pass = enc.beginComputePass();
+    pass.setPipeline(pbUnpackP); pass.setBindGroup(0, pb.unBG); pass.dispatchWorkgroups(gg[0], gg[1]); pass.end();
+    device.queue.submit([enc.finish()]);
+    pbUi();
+  }
+  function pbLive() { pb.on = false; pb.filled = false; pbUi(); }
+  function pbUi() {
+    const n = pb.list.length, el = $('pbSel');
+    const i = pb.on ? pb.list.findIndex((x) => x.t === pb.t) : -1;
+    if (pb.on && i < 0) pb.on = false;
+    // (w czasie przeciągania zakres i położenie suwaka stoją – nowe zapisy w MAX przychodzą kilka razy na sekundę i przestawiałyby go pod kursorem)
+    if (!pb.drag) { el.max = String(n); el.value = String(i >= 0 ? i : n); }
+    const mb = n * PB_BYTES / 1e6, span = n > 1 ? (pb.list[n - 1].t - pb.list[0].t) / 86400 : 0;
+    $('pbV').textContent = pbOn() ? pbLbl(pb.t) : n ? 'live' : 'recording…';
+    // (krótki napis o stałej szerokości; liczba zapisanych chwil – w dymku)
+    $('pbMem').textContent = n ? `${span < 1.95 ? `${Math.round(span * 24)} h` : `${span.toFixed(1)} d`} · ${mb < 1000 ? `${Math.round(mb)} MB` : `${(mb / 1000).toFixed(2)} GB`}` : '';
+    $('pbMem').title = n ? `${n} saved moments, ${span.toFixed(1)} days back; memory of this browser tab only` : '';
+    $('replay').classList.toggle('on', pbOn());
+    $('pbLive').disabled = !pbOn();
+    $('replayTag').style.display = pbOn() ? '' : 'none';
+    $('replayTag').textContent = pbOn() ? `⏪ ${pbLbl(pb.t)} – replay (maps only)` : '';
+  }
+  $('pbSel').addEventListener('input', () => { const i = +$('pbSel').value; if (i >= +$('pbSel').max || i >= pb.list.length) pbLive(); else pbShow(i); });
+  $('pbSel').addEventListener('pointerdown', () => { pb.drag = true; });
+  window.addEventListener('pointerup', () => { if (pb.drag) { pb.drag = false; pbUi(); } });
+  $('pbLive').onclick = pbLive;
+  $('pbClear').onclick = pbClear;
 
 
   // --- Widok 3D: tekstury (szum, grunt, chmury, światło) i potoki ---
@@ -1393,6 +1545,7 @@ async function init() {
   function advanceDriver() {
     // północ: zapis licznika opadu (stan na granicy terminu, przed dalszymi krokami)
     if (Math.abs(((sim.startHour * 3600 + sim.time) % 86400 + 86400) % 86400) < 1) accSnapshot();
+    pbTerm();                                                                   // powtórka: zapis pól map w tej chwili
     // nowy termin do najstarszego slotu (poprzedni względem A) – staje się terminem B, dawny B – terminem A
     // (model główny: reszta terminu – część policzona już po drodze, peLead)
     if (drv.mode === 'syn') {
@@ -1451,6 +1604,7 @@ async function init() {
   async function doReset() {
     sim.busy = true;
     snowHi.need = true;
+    pbClear();
     manipFlat();
     if (drv.mode === 'syn') {
       await prepareModel();
@@ -1815,7 +1969,7 @@ async function init() {
   const leafAut = (doy) => { const d = (((doy - 172 - (num('lat') < 0 ? 182.5 : 0)) % 365) + 365) % 365; return d >= 58 && d < 190 ? 1 : 0; };
 
   function encodeRender(enc) {
-    const ck = clock(sim.time);
+    const ck = clock(pbOn() ? pb.t : sim.time);                 // (powtórka: słońce na satelicie z zapisanej chwili)
     const sun = sunVector(num('lat'), ck.doy, ck.hour);
     for (const v of views) {
       if (v.mode === 0 && v3.on) {
@@ -1857,7 +2011,7 @@ async function init() {
         ...(tm ? { timestampWrites: tm.wr } : {}),
       });
       pass.setPipeline(renderPipe);
-      pass.setBindGroup(0, v.bg);
+      pass.setBindGroup(0, v.mode === 0 && pbOn() ? pb.bg : v.bg);   // powtórka: mapa z kopii pól zapisanej chwili
       pass.draw(3);
       pass.end();
       if (tm) tm.fin(enc);
@@ -2031,6 +2185,8 @@ async function init() {
     cxyEl.style.cursor = on ? 'grab' : 'crosshair';
     if (sim.fitMap) sim.fitMap();
     if (sim.stations) sim.stations.setVisible(!on);
+    if (sim.borders) sim.borders.show(!on);
+    brushRing(null);
     labels();
   }
   document.querySelectorAll('#viewSeg button').forEach((b) => b.addEventListener('click', () => setView3D(b.dataset.v === '3d')));
@@ -2191,7 +2347,7 @@ async function init() {
   document.querySelectorAll('.view .vhead h3').forEach((h) => h.addEventListener('click', () => {
     h.closest('.view').classList.toggle('collapsed'); savePrefs();
   }));
-  const PREF_CHECKS = ['tipOn', 'overlay', 'reliefShade', 'reliefIso', 'windArrows', 'cityOn', 'gridLines', 'clLow', 'clMid', 'clHigh', 'v3frz', 'v3cut', 'v3new'];
+  const PREF_CHECKS = ['tipOn', 'overlay', 'reliefShade', 'reliefIso', 'windArrows', 'cityOn', 'stOn', 'bordC', 'bordR', 'gridLines', 'clLow', 'clMid', 'clHigh', 'v3frz', 'v3cut', 'v3new'];
   function savePrefs() {
     try {
       const p = { tab: curTab(), layT: layTabCur, layOpen: [...document.querySelectorAll('#layGroups .lygrp.open')].map((g) => g.dataset.g), synView: $('synLevel').value, synO: syn.o, manipOpen: $('manipBox').open, ana: curAna(), anaUser, anaOn: !document.body.classList.contains('noana'), profMode: sim.profModePref || 'point',
@@ -2339,8 +2495,38 @@ async function init() {
       layFav.push(L.key);
       toast(`Added to Most used: ${layName(L)}`);
     }
-    try { localStorage.setItem('w3d-layfav', JSON.stringify(layFav)); } catch { /* brak pamięci */ }
+    layFavSave();
     layMostBuild();
+  }
+  const layFavSave = () => { try { localStorage.setItem('w3d-layfav', JSON.stringify(layFav)); } catch { /* brak pamięci */ } };
+  // kolejność warstw z gwiazdką: szare pudełko z lewej – przeciąganie w górę / w dół (pozycja ustala też klawisze 1–0). Słuchacze na oknie,
+  // nie przechwycenie wskaźnika: przenoszony w drzewie element traciłby przechwycenie. Klik po upuszczeniu nie wybiera warstwy.
+  function layGrip(g, b) {
+    g.onclick = (e) => e.stopPropagation();
+    g.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      const box = $('layMostList');
+      b.classList.add('drag'); box.classList.add('dragging');
+      const move = (ev) => {
+        const others = [...box.querySelectorAll('.lyq.fav')].filter((x) => x !== b);
+        const before = others.find((x) => { const r = x.getBoundingClientRect(); return ev.clientY < r.top + r.height / 2; });
+        if (before) { if (b.nextElementSibling !== before) box.insertBefore(b, before); }
+        else if (others.length && others[others.length - 1].nextElementSibling !== b) others[others.length - 1].after(b);
+      };
+      const eat = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+      const up = () => {
+        window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', up);
+        b.classList.remove('drag'); box.classList.remove('dragging');
+        const order = [...box.querySelectorAll('.lyq.fav')].map((x) => x.dataset.key);
+        const rest = layFav.filter((k) => !order.includes(k));      // (klucze warstw, których nie ma na liście – zostają na końcu)
+        const nw = [...order, ...rest];
+        if (JSON.stringify(nw) !== JSON.stringify(layFav)) { layFav.splice(0, layFav.length, ...nw); layFavSave(); }
+        window.addEventListener('click', eat, true);
+        setTimeout(() => { window.removeEventListener('click', eat, true); layMostBuild(); }, 0);
+      };
+      window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', up);
+    });
   }
   function layMostBuild() {
     const box = $('layMostList'), byKey = (k) => layEls.find((L) => L.key === k);
@@ -2351,7 +2537,12 @@ async function init() {
     [...fav, ...learned].forEach((L, n) => {
       const b = document.createElement('button'), r = document.createElement('span');
       b.className = 'lyq';
-      b.innerHTML = `<span>${layName(L)}</span>`;
+      b.innerHTML = `<span class="lyn">${layName(L)}</span>`;
+      const g = document.createElement('i');
+      g.className = 'lygrip';
+      if (n < fav.length) { b.classList.add('fav'); b.dataset.key = L.key; g.title = 'Drag up or down to change the order'; layGrip(g, b); }
+      else g.classList.add('none');                              // (wyuczone: puste miejsce – nazwy w jednej linii)
+      b.prepend(g);
       r.className = 'lyr';
       r.innerHTML = n < 10 ? `<kbd>${(n + 1) % 10}</kbd>` : '';
       const st = layStar(L), on = layFav.includes(L.key);
@@ -2479,7 +2670,7 @@ async function init() {
 
   // --- własny scenariusz: zapis do pliku / linku i wczytanie ---
   const stEls = () => [...document.querySelectorAll('#side input[id], #side select[id], #fieldV')]
-    .filter((el) => el.type !== 'file' && el.id !== 'paint');
+    .filter((el) => el.type !== 'file' && el.id !== 'paint' && el.id !== 'brushS');
   const gridQuery = () => `?dx=${CFG.DX}&nx=${NXD}&ny=${NYD}${CFG.OPEN ? '' : '&bc=per'}`;
   function getState() {
     const ui = {};
@@ -3244,8 +3435,33 @@ async function init() {
       $('fieldH').dispatchEvent(new Event('change'));
       labels();
     };
-    $('paint').onchange = paintView;
+    $('paint').onchange = () => { paintView(); brushRing(); };
     sel.onchange = paintView;
+  }
+  // promień pędzla: domyślnie (wartość z index.html) 2 km, ale co najmniej 2 oczka
+  if ($('brush').value === '2') $('brush').value = String(+Math.min(BR.hi, Math.max(2, 2 * CFG.DX / 1000)).toPrecision(3));
+  $('brushS').addEventListener('input', () => {
+    const km = BR.lo * Math.pow(BR.hi / BR.lo, num('brushS') / 1000);
+    $('brush').value = String(+Math.min(BR.hi, Math.max(BR.lo, km)).toPrecision(2));
+    labels(); brushRing();
+  });
+  function brushUi() {
+    const km = brushKm(), cells = km * 1000 / CFG.DX;
+    $('brushV').textContent = `${+toD(km, 'km').toPrecision(km < 10 ? 2 : 3)} ${unitD('km')} (${+cells.toPrecision(cells < 10 ? 2 : 3)} cells)`;
+    if (document.activeElement !== $('brushS')) $('brushS').value = String(Math.round(1000 * Math.log(km / BR.lo) / Math.log(BR.hi / BR.lo)));
+  }
+  // okrąg pędzla na mapie (przy włączonym malowaniu): e – zdarzenie myszy, null – ukryj, bez argumentu – odśwież w ostatnim położeniu
+  // (wywoływane też z onZoom i setView3D – bez zmiennych z dalszej części init)
+  function brushRing(e) {
+    const el = $('brushRing'), c = $('cxy');
+    if (e === null) sim.brushAt = null;
+    else if (e) { const r = c.getBoundingClientRect(); sim.brushAt = [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; }
+    const at = sim.brushAt;
+    if (!at || v3.on || !$('paint').checked) { el.style.display = 'none'; return; }
+    const r = c.getBoundingClientRect(), km = brushKm();
+    el.style.left = `${at[0] * r.width}px`; el.style.top = `${at[1] * r.height}px`;
+    el.style.width = `${2 * km * mz.s / L_KM * r.width}px`; el.style.height = `${2 * km * mz.s / LY_KM * r.height}px`;
+    el.style.display = 'block';
   }
   $('accWin').addEventListener('change', () => { accBase(); labels(); });
   $('monSel').addEventListener('input', () => monPick());
@@ -3324,6 +3540,8 @@ async function init() {
   function onZoom() {
     if (sim.fitScale) sim.fitScale();
     stations.markers();
+    if (sim.borders) sim.borders.view(mz);
+    brushRing();
     $('zoomTxt').textContent = mz.s > 1.01 ? `zoom ×${mz.s.toFixed(1)} · double-click – whole map` : '';
   }
   sim.setZoom = setZoom;
@@ -3387,6 +3605,9 @@ async function init() {
     absHour: (t) => sim.startHour + t / 3600,
     dateStr: (t) => { const ck = clock(t); return dateFromDoy(sim.year, ck.doy); },
     citiesOn: () => $('cityOn').checked,
+    // znaczniki stacji na mapie (przełącznik); nowa stacja włącza je z powrotem – inaczej dodana stacja byłaby niewidoczna
+    stationsOn: () => $('stOn').checked,
+    showStations: () => { if (!$('stOn').checked) stShow(true); },
     zoom: () => mz.s,
     // wysokość stacji z prawdziwego terenu (jak pod kursorem), szczyt w pobliżu, grunt modelu, powietrze na wysokości stacji
     realH: (xkm, ykm) => realHxy(MG + xkm * 1000 / CFG.DX, MG + ykm * 1000 / CFG.DY),
@@ -3398,9 +3619,28 @@ async function init() {
   sim.stations = stations;
   // miejscowości tylko na prawdziwym terenie (z mapy świata / DEM); klasy wielkości względem rozmiaru mapy (geo.js)
   let cityKey = '';
+  // granice krajów i regionów (Natural Earth, public/borders) – też tylko na prawdziwym terenie, pobierane razem z miejscowościami
+  const borders = createBorders($('mapInner'), NXD * CFG.DX / 1000, NYD * CFG.DY / 1000, () => ({ c: $('bordC').checked, r: $('bordR').checked }));
+  sim.borders = borders;
+  let bordKey = '';
+  async function refreshBorders(key) {
+    if (key === bordKey) return;
+    bordKey = key;
+    if (!key) { borders.set(null); return; }
+    try {
+      const b = await fetchBorders(num('lat'), num('lon'), NXD * CFG.DX / 1000, NYD * CFG.DY / 1000);
+      if (key === bordKey) borders.set(b);
+    } catch (e) {
+      if (key === bordKey) { bordKey = ''; borders.set(null); }
+      console.warn(e.message);
+    }
+  }
+  borders.view(mz);
+  for (const id of ['bordC', 'bordR']) $(id).addEventListener('change', () => borders.update());
   refreshCities = async () => {
     const LXk = NXD * CFG.DX / 1000, LYk = NYD * CFG.DY / 1000;
     const key = $('shape').value === 'dem' ? `${num('lat').toFixed(3)},${num('lon').toFixed(3)},${LXk},${LYk}` : '';
+    refreshBorders(key);
     if (key === cityKey) return;
     cityKey = key;
     if (!key) { stations.setCities([]); return; }
@@ -3414,6 +3654,14 @@ async function init() {
   };
   refreshCities();
   $('cityOn').addEventListener('change', () => stations.markers());
+  // przełącznik znaczników stacji: w Map overlays (stOn, zapamiętywany w w3d-ui) i jego odbicie w panelu stacji (stOnP)
+  function stShow(on) {
+    $('stOn').checked = $('stOnP').checked = on;
+    savePrefs();
+    stations.markers();
+  }
+  $('stOn').addEventListener('change', () => stShow($('stOn').checked));
+  $('stOnP').addEventListener('change', () => stShow($('stOnP').checked));
   for (const id of ['stAdd', 'stPeak']) $(id).addEventListener('click', () => document.body.classList.toggle('addst', !!stations.addMode));
   function setProfMode(m) {
     profMode = m;
@@ -3421,10 +3669,11 @@ async function init() {
     savePrefs();
     sndSrcUi();
   }
-  cxy.addEventListener('pointerleave', () => { sim.hover = null; $('tip').style.display = 'none'; });
+  cxy.addEventListener('pointerleave', () => { sim.hover = null; $('tip').style.display = 'none'; brushRing(null); });
   cxy.addEventListener('pointermove', (e) => {
     if (v3.on) return;
     const [x, y] = mapXY(e);
+    brushRing(e);
     if (sim.paint) { sim.paint.x = x; sim.paint.y = y; }
     const i = Math.floor(x), j = Math.floor(y);
     const r = cxy.getBoundingClientRect();
@@ -3447,7 +3696,7 @@ async function init() {
     const tip = $('tip'), hv = sim.hover;
     if (!hv || !sim.sfc || !$('tipOn').checked) { tip.style.display = 'none'; return; }
     const col = hv.col, i = col % NX, j = Math.floor(col / NX);
-    const v = (n) => sim.sfc[S[n] * NXY + col];
+    const v = (n) => pbVal(n, col) ?? sim.sfc[S[n] * NXY + col];   // (powtórka: wartości zapisanej chwili)
     const t2 = v('T2'), td2 = v('TD2');
     const es = (t) => 6.112 * Math.exp(17.67 * t / (t + 243.5));
     const rh = Math.min(100, 100 * es(td2) / es(t2));
@@ -3586,6 +3835,10 @@ async function init() {
     $('mapInner').style.width = `${w}px`;
     $('mapInner').style.height = `${h}px`;
     $('mapInner').style.left = `${Math.round(A - (W - w) / 2)}px`;      // (pole wyśrodkowane – left to przesunięcie od środka)
+    // pasek powtórki pod mapą, w jej szerokości (co najmniej ~460 px); w widoku 3D schowany (powtórka dotyczy map)
+    $('replay').style.display = v3.on ? 'none' : '';
+    $('replay').style.marginLeft = `${Math.round(Math.max(0, Math.min(A, W - 460)))}px`;
+    $('replay').style.width = `${Math.round(Math.min(Math.max(w, 460), W))}px`;
     // nagłówek z legendą też wychodzi spod panelu
     $('mapHead').style.paddingLeft = ov > 0 && !document.fullscreenElement ? `${Math.round(Math.min(ov, W * 0.6))}px` : '';
   }
@@ -3623,7 +3876,7 @@ async function init() {
 
   // --- legendy ---
   // skala o stałych klasach (WX Charts): podpisy [dół, góra, podziałka]. Imperialnie: temperatura i wiatr – okrągłe wartości w °F i mph ustawione na pasku wg klas, reszta – progi przeliczone
-  const WX_NICE = { temp: [-20, 0, 20, 32, 50, 70, 90, 110], wind: [10, 20, 30, 40, 60, 80, 100, 130] };
+  const WX_NICE = { temp: [-40, -20, 0, 20, 32, 50, 70, 90, 110], wind: [10, 20, 30, 40, 60, 80, 100, 130] };
   function wxLegend(i) {
     const ws = WXS[i], n = ws.t.length, top = ws.t[n - 1];
     // klasy stałe (Meteologix): podpisy tylko na granicach klas, bez końców paska; m/s imperialnie w mph
@@ -3692,7 +3945,7 @@ async function init() {
       if (r.id === 55) note += ' · red contours: SRH 0–3 km every 100 m²/s² (thick 200) · arrows: shear 0–6 km (full length ' + fm(30, 'm/s') + ')';
       if (r.id === 53 || r.id === 54) note += ' · > 150 m²/s² favours supercells, > 300 – tornadoes (with high CAPE and shear)';
       if (r.id === 56) note += ' · > 1 supercells possible, > 4 – favourable';
-      if (r.id === 51) note += ` · > ${fm(20, 'm/s')} organised storms, > ${fm(25, 'm/s')} supercells`;
+      if (r.id === 51) note += ' · > 40 kt organised storms, > 50 kt supercells';   // (skala w węzłach – Meteologix; ~20 i ~25 m/s)
       if (r.id === 42) note += ' · flickering dots: lightning (density ∝ flash rate)';
       if (fd.cmap === 20) { unitOf = 'm³/s'; lo = `${dT(0.5)}`; hi = `${dT(1000)} ${unitD('m³/s')}`; ticks = [[dT(5), 0.3], [dT(50), 0.6], [dT(500), 0.91]]; note += ' – water flowing over the terrain (log scale); floods after downpours'; }
       if (fd.cmap === 19) { unitOf = 'cm'; lo = '0'; hi = `${dT(8)} ${unitD('cm')}`; ticks = [[dT(0.5), 0.0625], [dT(2), 0.25], [dT(5), 0.625]]; note += ` – yellow < ${fm(2, 'cm')}, orange ${nD(2, 'cm')}–${fm(5, 'cm')}, purple > ${fm(5, 'cm')}`; }
@@ -3748,7 +4001,7 @@ async function init() {
     $('wdirV').textContent = `${num('wdir')}° (${dirs[Math.round(num('wdir') / 45) % 8]})`;
     $('soilV').textContent = `${num('soil')} %`;
     $('hillsV').textContent = fmH(num('hills'));
-    $('brushV').textContent = `${+nD(num('brush'), 'km', 1)} ${unitD('km')}`;
+    brushUi();
     $('rangeV').textContent = `×${Math.pow(2, num('range')).toFixed(2)}`;
     $('cloudAlphaV').textContent = `${num('cloudAlpha')} %`;
     $('zsV').textContent = fmH(num('zs'));
@@ -4397,6 +4650,16 @@ async function init() {
     t() { return { simHours: sim.time / 3600, sfcHours: (sim.sfcT ?? 0) / 3600 }; },
     // pełny zapis przebiegu: stan gotowy, plik, sumy kontrolne buforów (testy)
     ready() { return !sim.busy; },
+    // powtórka: stan zapisu; t – wybór zapisanej chwili [s] (null – na żywo); grid – pole z zapisanej chwili (jak sfcGrid), 'clear' – usunięcie
+    async replay(t, grid) {
+      await pb.chain;
+      if (t === 'clear') pbClear();
+      else if (t === null) pbLive();
+      else if (t !== undefined) { const i = pb.list.findIndex((x) => x.t === t); if (i >= 0) pbShow(i); }
+      const out = { n: pb.list.length, times: pb.list.map((x) => x.t), mb: +(pb.list.length * PB_BYTES / 1e6).toFixed(1), on: pbOn(), fields: PB_F.length };
+      if (grid && pbOn()) { out.v = []; for (let j = 0; j < NYD; j++) for (let i = 0; i < NXD; i++) out.v.push(pbVal(grid, (j + MG) * NX + i + MG)); }
+      return out;
+    },
     // gęstszy teren i pokrycie do obrazu wczytane (testy zrzutów)
     hiInfo: () => ({ dem: demHiOk(), veg: vegHiOk(), F: DEMF }),
     runBlob(onProgress) { return buildRunFile(onProgress); },
@@ -5362,11 +5625,11 @@ async function init() {
     // malowanie terenu (na żywo, bez restartu)
     const pw = $('paintWhat').value;
     if (sim.paint && pw === 'water') {
-      paintWater(sim.paint.x, sim.paint.y, num('brush') * 1000 / CFG.DX, sim.paint.sign > 0);
+      paintWater(sim.paint.x, sim.paint.y, brushKm() * 1000 / CFG.DX, sim.paint.sign > 0);
     } else if (sim.paint && pw.startsWith('veg:')) {
-      paintSurface(sim.paint.x, sim.paint.y, num('brush') * 1000 / CFG.DX, sim.paint.sign > 0 ? +pw.slice(4) : -1);
+      paintSurface(sim.paint.x, sim.paint.y, brushKm() * 1000 / CFG.DX, sim.paint.sign > 0 ? +pw.slice(4) : -1);
     } else if (sim.paint) {
-      paintBrush(sim.hv, CFGV, sim.paint.x, sim.paint.y, num('brush') * 1000 / CFG.DX, sim.paint.sign * 600 * realDt, 8000, !CFG.OPEN);
+      paintBrush(sim.hv, CFGV, sim.paint.x, sim.paint.y, brushKm() * 1000 / CFG.DX, sim.paint.sign * 600 * realDt, 8000, !CFG.OPEN);
       $('shape').value = 'painted';
       applyTerrain();
       $('hills').value = String(Math.round(sim.hmax / 50) * 50);
@@ -5441,6 +5704,8 @@ async function init() {
   sndSrcUi();
   labels();
   loadPrefs();                                     // zapamiętane ustawienia widoku (zakładka, nakładki, zwinięte panele)
+  $('stOnP').checked = $('stOn').checked;
+  stations.markers();
   if (sim.profModePref) setProfMode(sim.profModePref);
   // scenariusz z linku (#s=…)
   if (location.hash.startsWith('#s=')) {

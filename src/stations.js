@@ -67,6 +67,7 @@ export function createStations(ctx) {
 
   function add(xkm, ykm, name, zs) {
     const z = zs ?? ctx.realH(xkm, ykm);
+    if (ctx.showStations) ctx.showStations();
     const nm = (name || $('stName').value || '').trim() || `Station ${list.length + 1}`;
     list.push(fresh({ name: nm.slice(0, 40), xkm, ykm, zs: z }));
     sel = list.length - 1;
@@ -114,7 +115,7 @@ export function createStations(ctx) {
     const labs = [];
     meas.font = '600 11px system-ui, sans-serif';
     const st = [];
-    list.forEach((s, n) => {
+    if (!ctx.stationsOn || ctx.stationsOn()) list.forEach((s, n) => {
       const [l, t] = pos(s.xkm, s.ykm);
       if (l < 0 || l > 100 || t < 0 || t > 100) return;          // poza oknem zoomu
       const px = l / 100 * W, py = t / 100 * H;

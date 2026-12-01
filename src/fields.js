@@ -5,7 +5,7 @@ import { VEG_COLORS } from './climate.js';
 //   cmap: numer skali kolorów – legenda w legendCss niżej, mapa w render.wgsl (cmapOf – osobna tabela pole → skala,
 //         przy zmianie skali poprawiać oba miejsca); od WX_CMAP0 skale WX Charts z wxscales.js
 //   range: 'static' (stała skala z wysokości mapy, wierzchu przekroju i oczka siatki – staticRange), 'zero' (od zera do maksimum
-//         danych – tylko dni upalne i noce tropikalne), 'fixed', 'terrain'. Skale nie zależą od bieżących danych (użytkownik: wszystkie
+//         danych w pełnych dziesiątkach – tylko dni charakterystyczne), 'fixed', 'terrain'. Skale nie zależą od bieżących danych (użytkownik: wszystkie
 //         skale statyczne – wcześniej zakres θ, θe, q, w, u, v, θ', p' szedł za min–max pola i przeskakiwał z każdą kopią pól)
 
 export const FIELDS = {
@@ -67,8 +67,9 @@ export const FIELDS = {
   49: { name: 'Wind gusts (10 m)', unit: 'm/s', cmap: 23, range: 'fixed', fixed: [0, 40] },
   50: { name: 'Wind 10 m above ground (with arrows)', unit: 'm/s', cmap: 23, range: 'fixed', fixed: [0, 30] },
   55: { name: 'Storm parameters: CAPE + SRH 0–3 km + shear 0–6 km', unit: 'J/kg', cmap: 27, range: 'fixed', fixed: [0, 3000] },
-  51: { name: 'Wind shear 0–6 km (with arrows)', unit: 'm/s', cmap: 41, range: 'fixed', fixed: [0, 40] },
-  52: { name: 'Wind shear 0–1 km', unit: 'm/s', cmap: 41, range: 'fixed', fixed: [0, 25] },
+  // (pole w m/s – zakres w m/s; skala Meteologix i legenda w węzłach – render.wgsl przelicza)
+  51: { name: 'Wind shear 0–6 km (with arrows)', unit: 'kt', cmap: 41, range: 'fixed', fixed: [0, 40] },
+  52: { name: 'Wind shear 0–1 km', unit: 'kt', cmap: 41, range: 'fixed', fixed: [0, 25] },
   53: { name: 'SRH 0–3 km (storm-relative helicity)', unit: 'm²/s²', cmap: 42, range: 'fixed', fixed: [-200, 600] },
   54: { name: 'SRH 0–1 km', unit: 'm²/s²', cmap: 42, range: 'fixed', fixed: [-200, 600] },
   56: { name: 'SCP – supercell composite', unit: '', cmap: 43, range: 'fixed', fixed: [0, 10] },
@@ -146,8 +147,10 @@ export function rangeFor(id, lo, hi, opt) {
     case 'fixed':
       return { lo: f.fixed[0], hi: f.fixed[1], iso: f.iso ? (opt.vertical ? 5 : 1) : 0 };
     case 'terrain': return { lo: 0, hi: Math.max(opt.hmax, 1), iso: 0 };
+    // dni charakterystyczne: od zera do maksimum zaokrąglonego w górę do pełnych dziesiątek (51 → 60; wcześniej 1, 2, 5 × 10^n –
+    // przy 51 dniach skala do 100 i połowa kolorów nieużywana, użytkownik)
     case 'zero': {
-      const m = niceStep(Math.max(hi, f.minHi) / 1.0001);
+      const m = 10 * Math.ceil(Math.max(hi, f.minHi) / 10 - 1e-6);
       return { lo: 0, hi: m, iso: 0 };
     }
     default: return staticRange(id, opt);

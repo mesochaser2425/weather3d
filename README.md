@@ -105,6 +105,7 @@ The user interface is in English; comments in the source code are in Polish.
 | [ESA CCI / C3S Land Cover 2020 v2.1.1](https://planetarycomputer.microsoft.com/dataset/esa-cci-lc) (300 m), read from Microsoft Planetary Computer | Forest leaf type (needleleaf / broadleaf / mixed) | © ESA Climate Change Initiative – Land Cover project (UCLouvain) / Copernicus Climate Change Service. Generated using Copernicus Climate Change Service information 2020; free use with attribution |
 | [Terrain Tiles on AWS](https://registry.opendata.aws/terrain-tiles/) | Terrain and the land–sea map | See the credits below |
 | [GeoNames](https://www.geonames.org) | Place names in `public/cities` (selected places, main GeoNames names) | CC BY 4.0 |
+| [Natural Earth](https://www.naturalearthdata.com) 1:10m admin-1 states and provinces | Country and regional borders in `public/borders` | Public domain. Made with Natural Earth |
 | [Open-Meteo](https://open-meteo.com/) | ERA5 normals near the ground, downloaded in the background | CC BY 4.0, weather data by Open-Meteo.com. ERA5: Copernicus Climate Change Service |
 | [NOAA PSL](https://psl.noaa.gov): NCEP/NCAR Reanalysis 1, GHCN_CAMS, GPCC, GPCP | Built-in climatologies | NCEP/NCAR Reanalysis, GHCN_CAMS, GPCC and GPCP data provided by the NOAA PSL, Boulder, Colorado, USA, from their website at https://psl.noaa.gov. Fan and van den Dool (2008), Schneider et al. (2011) |
 

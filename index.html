@@ -178,6 +178,14 @@
     .lyq kbd { font: 10px ui-monospace, monospace; color: var(--dim); }
     .lyq.on kbd { color: var(--tile-ink); }
     .lyr { display: flex; align-items: center; gap: 10px; flex: none; }
+    .lyq .lyn { flex: 1 1 auto; }
+    /* uchwyt do zmiany kolejności „Most used”: szare pudełko z kropkami */
+    .lygrip { flex: none; width: 14px; height: 22px; margin: -4px 0 -4px -4px; border-radius: 3px; background-color: #6b6b78; cursor: grab; touch-action: none;
+      background-image: radial-gradient(circle, rgba(0, 0, 0, .5) 1.1px, transparent 1.5px); background-size: 5px 5px; background-position: 2px 1px; }
+    .lygrip:hover { background-color: #8a8a96; }
+    .lygrip.none { visibility: hidden; }
+    #layMostList.dragging, #layMostList.dragging .lygrip { cursor: grabbing; user-select: none; }
+    .lyq.drag { outline: 1px dashed var(--accent); outline-offset: -1px; background: var(--panel3); }
     .lystar { font-style: normal; font-size: 16px; line-height: 1; color: var(--dim); cursor: pointer; padding: 0 2px; flex: none; }
     .lystar:hover { color: #fff; }
     .lystar.on { color: #ffc83d; }
@@ -266,8 +274,29 @@
     #mapHead .tools { display: flex; gap: 6px; }
     #mapBox { position: relative; flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; }
     #mapInner { position: relative; }
+    #replay { display: flex; align-items: center; gap: 8px; align-self: flex-start; min-height: 26px; font-size: 12px; color: var(--muted); }
+    #replay .rlbl { white-space: nowrap; }
+    #replay input[type=range] { flex: 1 1 auto; min-width: 80px; }
+    /* napisy obok suwaka o stałej szerokości – inaczej suwak zmieniał długość pod kursorem przy przejściu „live” ↔ data i skakał (użytkownik) */
+    #replay #pbV { flex: 0 0 auto; width: 19ch; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; color: var(--text); }
+    #replay.on #pbV { color: #ffb347; }
+    #pbMem { flex: 0 0 auto; width: 17ch; text-align: right; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums; color: var(--dim); }
+    #replay .btn, #replay .rlbl { flex: 0 0 auto; }
+    #replayTag { position: absolute; left: 12px; top: 10px; padding: 3px 9px; background: rgba(0, 0, 0, .6); color: #ffb347; font-size: 12px; border-radius: 3px; pointer-events: none; }
     canvas.gpu { display: block; width: 100%; height: 100%; background: #000; }
     #cxy { touch-action: none; cursor: crosshair; }
+    /* okrąg pędzla terenu (promień pędzla w skali mapy) */
+    #brushRing { position: absolute; display: none; pointer-events: none; border: 1.5px solid rgba(255, 255, 255, .9); border-radius: 50%;
+      box-shadow: 0 0 0 1px rgba(0, 0, 0, .55), inset 0 0 0 1px rgba(0, 0, 0, .55); transform: translate(-50%, -50%); }
+    /* granice krajów i regionów (borders.js): stała grubość na ekranie; kraje – ciemna linia w jasnym obrzeżu, regiony – ciemne kreski
+       na jaśniejszym obrzeżu (czarne izolinie i poziomice terenu to linie bez obrzeża; na ciemnym gruncie samą ciemną linię gubiło) */
+    #borders { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; overflow: hidden; }
+    #borders path { fill: none; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+    #borders .bh { stroke: rgba(255, 255, 255, .55); stroke-width: 4px; stroke-linecap: round; }
+    #borders .bc { stroke: rgba(20, 16, 28, .95); stroke-width: 1.5px; stroke-linecap: round; }
+    #borders .brh { stroke: rgba(255, 255, 255, .4); stroke-width: 3px; stroke-linecap: round; }
+    #borders .br { stroke: rgba(20, 16, 28, .85); stroke-width: 1.2px; stroke-dasharray: 6 3; }
+    #borders .bs { stroke: rgba(20, 16, 28, .5); stroke-width: .8px; stroke-dasharray: 3 3; }
     #mapBox:fullscreen { background: #000; }
     #legXY { flex: 0 1 460px; min-width: 260px; margin: 0 0 0 auto; }
     #legXY .note { display: none; }
@@ -652,8 +681,9 @@
           <h4>Brush</h4>
           <label class="row"><input id="paint" type="checkbox" /> Paint on the map (left button: raise / add, right button: lower / remove)</label>
           <label><span class="lbl">Paint with</span><select id="paintWhat"></select></label>
-          <label><span class="lbl">Brush radius <b id="brushV"></b></span>
-            <input id="brush" type="range" min="0.5" max="6" step="0.25" value="2" /></label>
+          <label title="The range follows the size of the map: from half a grid cell to a brush half as wide as the map. The ring on the map shows the brush"><span class="lbl">Brush radius <b id="brushV"></b></span>
+            <input id="brushS" type="range" min="0" max="1000" step="1" value="500" /></label>
+          <input id="brush" type="number" value="2" hidden />
         </div>
         <div class="box">
           <h4>Surface (a change restarts)</h4>
@@ -673,7 +703,7 @@
         <div class="seg" id="layTabs"><button data-l="most" class="on">Most used</button><button data-l="all">All</button><button data-l="info">Model information</button></div>
         <div class="col" id="layMost">
           <div><h4>Most used</h4>
-            <div class="hint">Click a star to add or remove a layer at once; layers you use a lot also join the list by themselves. Keys 1–0 switch the first ten from anywhere.</div></div>
+            <div class="hint">Click a star to add or remove a layer at once; layers you use a lot also join the list by themselves. Drag the grey box to move a starred layer up or down. Keys 1–0 switch the first ten from anywhere.</div></div>
           <div id="layMostList"></div>
           <button id="layMostReset" class="btn sm" style="align-self:flex-start; display:none" title="Remove the layers added from your use (they can come back with further use)">Forget learned layers</button>
         </div>
@@ -780,6 +810,9 @@
           <label class="row"><input id="reliefIso" type="checkbox" checked /> Contour lines</label>
           <label class="row"><input id="windArrows" type="checkbox" /> Wind arrows (W)</label>
           <label class="row" title="Places above 1000 inhabitants (GeoNames, CC BY 4.0) – only on real terrain from the world map. Dot size and labels depend on the map zoom; other names on hover. Clicking a dot adds a weather station."><input id="cityOn" type="checkbox" checked /> Cities and villages (click – station)</label>
+          <label class="row" title="Yellow squares with the names of your weather stations (Analysis → Stations). Hidden stations keep measuring; adding a new station shows them again."><input id="stOn" type="checkbox" checked /> Weather stations</label>
+          <label class="row" title="Natural Earth 1:10 million (public domain) – only on real terrain from the world map. Accurate to about 1 km."><input id="bordC" type="checkbox" checked /> Country borders</label>
+          <label class="row" title="First-level regions: voivodeships, German states, US states… In France, Italy and Spain the regions, in the UK England, Scotland, Wales and Northern Ireland; their departments and provinces appear when the visible map is narrower than ~300 km. Natural Earth 1:10 million (public domain)."><input id="bordR" type="checkbox" checked /> Regional borders (voivodeships, states…)</label>
           <label class="row"><input id="gridLines" type="checkbox" checked /> Helper grid (not on satellite images)</label>
           <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center"><span class="lbl">Cloud levels:</span>
             <label class="row"><input id="clLow" type="checkbox" checked /> low</label>
@@ -837,9 +870,19 @@
           <canvas id="cxy" class="gpu"></canvas>
           <div id="north">N<br>▲</div>
           <div id="scale"><span id="scaleTxt"></span><i id="scaleBar"></i><span id="zoomTxt"></span></div>
+          <div id="brushRing"></div>
           <div id="tip"></div>
           <div id="probe" title="Probe"></div>
+          <div id="replayTag" style="display:none"></div>
         </div>
+      </div>
+      <div id="replay" title="Replay: drag back to see the maps at an earlier moment of this run (every 30 min; older moments thinned out). The simulation keeps running. Kept only in this tab's memory – gone when you close or reload the page or restart">
+        <span class="rlbl">⏪ Replay</span>
+        <input id="pbSel" type="range" min="0" max="0" step="1" value="0" />
+        <b id="pbV">recording…</b>
+        <button id="pbLive" class="btn sm" title="Back to the current moment" disabled>▶ Live</button>
+        <span id="pbMem"></span>
+        <button id="pbClear" class="btn sm" title="Delete the saved replay from memory">Clear</button>
       </div>
     </section>
 
@@ -877,6 +920,7 @@
           The station list is remembered in the browser and in saved states.</div>
         <input id="stName" type="text" placeholder="name of the new station (optional)" maxlength="40" />
         <div class="btns"><button id="stAdd" class="btn primary">+ Add station (click the map)</button><button id="stAddProbe" class="btn">At the probe</button><button id="stPeak" class="btn" title="Station on a summit: click the map near a mountain – the station goes to the highest point of the real terrain within ~1 grid cell (min. 2 km). Station height from the detailed terrain; a station above the model ground measures the model air at its own height">⛰ Summit</button></div>
+        <label class="row" title="Same switch as Settings → Map overlays → Weather stations. Hidden stations keep measuring."><input id="stOnP" type="checkbox" checked /> Show the stations on the map</label>
         <table id="stTable"></table>
         <div style="display:flex; gap:8px; align-items:center"><h3 class="mh" id="stMetTitle" style="flex:1">Meteogram</h3>
           <select id="stRange" style="width:auto"><option value="d3">3 days (every 10 min)</option><option value="d120">up to 120 days (hourly)</option><option value="all">whole period (daily)</option></select>
