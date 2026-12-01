@@ -339,6 +339,7 @@ fn unpack(@builtin(global_invocation_id) g: vec3u) {
   }
   // co termin (advanceDriver): spakowanie pól na GPU, odczyt do RAM (kolejno, łańcuchem)
   function pbTerm() {
+    if (!$('pbRec').checked) return;                                        // powtórka wyłączona w Settings
     const t = sim.time, enc = device.createCommandEncoder(), gg = groups(PB_NP * PB_NV, 64);
     const pass = enc.beginComputePass(); pass.setPipeline(pbPackP); pass.setBindGroup(0, pb.packBG); pass.dispatchWorkgroups(gg[0], gg[1]); pass.end();
     const rb = buf(PB_BYTES, U.MAP_READ | U.COPY_DST, 'pbRead'), gen = pb.gen;
@@ -418,6 +419,16 @@ fn unpack(@builtin(global_invocation_id) g: vec3u) {
   window.addEventListener('pointerup', () => { if (pb.drag) { pb.drag = false; pbUi(); } });
   $('pbLive').onclick = pbLive;
   $('pbClear').onclick = pbClear;
+  // wyłączenie powtórki (Settings → Replay, w3d-ui): bez zapisu, zapis z pamięci usunięty (też kopia pól na GPU), pasek pod mapą schowany
+  function pbRecUi() {
+    if (!$('pbRec').checked) {
+      pbClear();
+      if (pb.buf) { pb.buf.destroy(); pb.buf = pb.bg = pb.unBG = null; }
+    }
+    if (sim.fitMap) requestAnimationFrame(() => sim.fitMap());
+  }
+  $('pbRec').addEventListener('change', pbRecUi);
+  $('pbRecMb').textContent = `${PB_BYTES < 1e7 ? (PB_BYTES / 1e6).toFixed(1) : Math.round(PB_BYTES / 1e6)} MB each time on this grid, at most ${(PB_CAP / 1e9).toFixed(1)} GB`;
 
 
   // --- Widok 3D: tekstury (szum, grunt, chmury, światło) i potoki ---
@@ -2347,7 +2358,7 @@ fn unpack(@builtin(global_invocation_id) g: vec3u) {
   document.querySelectorAll('.view .vhead h3').forEach((h) => h.addEventListener('click', () => {
     h.closest('.view').classList.toggle('collapsed'); savePrefs();
   }));
-  const PREF_CHECKS = ['tipOn', 'overlay', 'reliefShade', 'reliefIso', 'windArrows', 'cityOn', 'stOn', 'bordC', 'bordR', 'gridLines', 'clLow', 'clMid', 'clHigh', 'v3frz', 'v3cut', 'v3new'];
+  const PREF_CHECKS = ['tipOn', 'overlay', 'reliefShade', 'reliefIso', 'windArrows', 'cityOn', 'stOn', 'bordC', 'bordR', 'pbRec', 'gridLines', 'clLow', 'clMid', 'clHigh', 'v3frz', 'v3cut', 'v3new'];
   function savePrefs() {
     try {
       const p = { tab: curTab(), layT: layTabCur, layOpen: [...document.querySelectorAll('#layGroups .lygrp.open')].map((g) => g.dataset.g), synView: $('synLevel').value, synO: syn.o, manipOpen: $('manipBox').open, ana: curAna(), anaUser, anaOn: !document.body.classList.contains('noana'), profMode: sim.profModePref || 'point',
@@ -2670,7 +2681,7 @@ fn unpack(@builtin(global_invocation_id) g: vec3u) {
 
   // --- własny scenariusz: zapis do pliku / linku i wczytanie ---
   const stEls = () => [...document.querySelectorAll('#side input[id], #side select[id], #fieldV')]
-    .filter((el) => el.type !== 'file' && el.id !== 'paint' && el.id !== 'brushS');
+    .filter((el) => el.type !== 'file' && el.id !== 'paint' && el.id !== 'brushS' && el.id !== 'pbRec');
   const gridQuery = () => `?dx=${CFG.DX}&nx=${NXD}&ny=${NYD}${CFG.OPEN ? '' : '&bc=per'}`;
   function getState() {
     const ui = {};
@@ -3836,7 +3847,7 @@ fn unpack(@builtin(global_invocation_id) g: vec3u) {
     $('mapInner').style.height = `${h}px`;
     $('mapInner').style.left = `${Math.round(A - (W - w) / 2)}px`;      // (pole wyśrodkowane – left to przesunięcie od środka)
     // pasek powtórki pod mapą, w jej szerokości (co najmniej ~460 px); w widoku 3D schowany (powtórka dotyczy map)
-    $('replay').style.display = v3.on ? 'none' : '';
+    $('replay').style.display = v3.on || !$('pbRec').checked ? 'none' : '';
     $('replay').style.marginLeft = `${Math.round(Math.max(0, Math.min(A, W - 460)))}px`;
     $('replay').style.width = `${Math.round(Math.min(Math.max(w, 460), W))}px`;
     // nagłówek z legendą też wychodzi spod panelu
@@ -5706,6 +5717,7 @@ fn unpack(@builtin(global_invocation_id) g: vec3u) {
   loadPrefs();                                     // zapamiętane ustawienia widoku (zakładka, nakładki, zwinięte panele)
   $('stOnP').checked = $('stOn').checked;
   stations.markers();
+  pbRecUi();                                       // powtórka wyłączona w ustawieniach – bez paska pod mapą
   if (sim.profModePref) setProfMode(sim.profModePref);
   // scenariusz z linku (#s=…)
   if (location.hash.startsWith('#s=')) {
